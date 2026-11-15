@@ -1,7 +1,12 @@
 """m10 · 创作者面游戏分析（analyze_game）：解析/空code_ref丢弃/降级/报告标注。"""
+import os
 import pathlib
 import sys
 
+# 强制清 NO_PROXY：环境若含 [::1] 会让 gradio import 时 httpx 解析端口崩（InvalidURL ':1]'）。
+# 上传验证测试 import playtest.ui（含 gradio），须在 import 前覆盖而非 setdefault。
+os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+os.environ["no_proxy"] = "127.0.0.1,localhost"
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from playtest.analyze import analyze_game, render_report_md
 
@@ -84,6 +89,54 @@ def test_bundled_2048_self_contained():
     text = bundled.read_text(encoding="utf-8")
     leftover = re.findall(r"@import[^;]+;|url\((?!['\"]?data:)[^)]+\)", text)
     assert not leftover, f"bundled 2048 残留外部引用: {leftover[:5]}"
+
+
+def test_upload_no_input():
+    from playtest.ui import do_analyze_upload
+    msg = do_analyze_upload(None, "")
+    assert "请上传" in msg
+
+
+def test_upload_bad_url_scheme():
+    from playtest.ui import do_analyze_upload
+    msg = do_analyze_upload(None, "file:///etc/passwd")
+    assert "http" in msg and "❌" in msg
+
+
+def test_upload_zip_slip_rejected():
+    import tempfile
+    import zipfile
+    from playtest.ui import do_analyze_upload
+    with tempfile.TemporaryDirectory() as td:
+        zp = pathlib.Path(td) / "evil.zip"
+        with zipfile.ZipFile(zp, "w") as z:
+            z.writestr("../evil.html", "<html></html>")
+        msg = do_analyze_upload(str(zp), "")
+        assert "越界" in msg or "❌" in msg
+
+
+def test_upload_ssrf_loopback_rejected():
+    from playtest.ui import do_analyze_upload
+    msg = do_analyze_upload(None, "http://127.0.0.1/game.html")
+    assert "内网" in msg or "回环" in msg
+
+
+def test_upload_ssrf_private_rejected():
+    from playtest.ui import do_analyze_upload
+    msg = do_analyze_upload(None, "http://192.168.1.1/game.html")
+    assert "内网" in msg or "回环" in msg
+
+
+def test_upload_zip_bomb_rejected():
+    import tempfile
+    import zipfile
+    from playtest.ui import do_analyze_upload
+    with tempfile.TemporaryDirectory() as td:
+        zp = pathlib.Path(td) / "bomb.zip"
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("big.html", b"\0" * 21_000_000)  # 解压 21MB > 20MB 限
+        msg = do_analyze_upload(str(zp), "")
+        assert "20MB" in msg or "❌" in msg
 
 
 if __name__ == "__main__":
