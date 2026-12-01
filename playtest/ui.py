@@ -1775,9 +1775,19 @@ _MOBILE_HEAD = """<style>
 :root{--pt-bg:#f7f7f8;--pt-surface:#ffffff;--pt-surface2:#f9fafb;--pt-border:#e5e7eb;
   --pt-text:#18181b;--pt-muted:#6b7280;--pt-accent:#5b5bd6;--pt-ok:#16a34a;--pt-warn:#d97706;
   --pt-danger:#dc2626;--pt-cyan:#5b5bd6;color-scheme:light;}
-/* 浅色 primary 覆盖 Gradio Soft 默认深色 primary（修「导出」黑方块）；排除深色态以免压过深色令牌。 */
-:root:not([data-pt-theme="dark"]){--border-color-accent:#5b5bd6!important;--color-accent-soft:#eef2ff!important;
-  --button-primary-background-fill:#5b5bd6!important;--button-primary-text-color:#ffffff!important;}
+/* 浅色须全套覆盖 Gradio Soft 令牌（不只 primary）：否则 secondary/body/block/input 沿用
+   Soft 默认随系统偏好，系统深色时导航/分享变深而外壳仍浅⇒混色（部署 iframe 实证）。 */
+:root:not([data-pt-theme="dark"]){
+  --body-background-fill:#f7f7f8!important;--body-text-color:#18181b!important;--body-text-color-subdued:#6b7280!important;
+  --block-background-fill:#ffffff!important;--block-border-color:#e5e7eb!important;--block-label-text-color:#6b7280!important;
+  --block-title-text-color:#18181b!important;--block-label-background-fill:transparent!important;--block-label-border-color:transparent!important;
+  --border-color-primary:#e5e7eb!important;--border-color-accent:#5b5bd6!important;
+  --button-primary-background-fill:#5b5bd6!important;--button-primary-text-color:#ffffff!important;
+  --button-secondary-background-fill:#f9fafb!important;--button-secondary-text-color:#18181b!important;
+  --input-background-fill:#ffffff!important;--input-border-color:#e5e7eb!important;--input-placeholder-color:#6b7280!important;
+  --background-fill-primary:#f7f7f8!important;--background-fill-secondary:#ffffff!important;--color-accent-soft:#eef2ff!important;
+  --table-odd-background-fill:#ffffff!important;--table-even-background-fill:#f9fafb!important;--table-border-color:#e5e7eb!important;
+  --code-background-fill:#f9fafb!important;--chatbot-code-background-fill:#f9fafb!important;}
 :root[data-pt-theme="dark"]{--pt-bg:#0f1115;--pt-surface:#15181d;--pt-surface2:#191d23;
   --pt-border:#23272e;--pt-text:#e6e8eb;--pt-muted:#8a9099;--pt-accent:#818cf8;--pt-ok:#4ade80;
   --pt-warn:#fbbf24;--pt-danger:#f87171;--pt-cyan:#818cf8;color-scheme:dark;}
