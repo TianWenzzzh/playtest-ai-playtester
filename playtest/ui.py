@@ -1443,8 +1443,8 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
   .panel code,.prose code{background:#f2f2f2!important;color:#000!important;}
   .prose th{background:#eee!important;color:#333!important;}
 }
-.pt-topactions{position:fixed;top:10px;right:16px;display:flex!important;flex-direction:row!important;
-  align-items:center;gap:8px;z-index:5;width:auto!important;}
+.pt-topactions{position:static!important;float:right!important;margin:-45px 16px 0 0!important;
+  display:flex!important;flex-direction:row!important;align-items:center;gap:8px;z-index:5;width:auto!important;}
 .pt-topactions > *{width:auto!important;flex:0 0 auto!important;}
 .pt-topactions .block{width:auto!important;margin:0!important;}
 .pt-topbtn button{padding:6px 14px!important;font-size:12px!important;border-radius:7px!important;width:auto!important;min-width:70px!important;}
@@ -1488,9 +1488,13 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
   box-shadow:0 2px 8px rgba(20,22,30,.06)!important;padding:12px 14px!important;}
 .chat-core .message-row.bot-row .message code{background:var(--pt-surface2)!important;
   border:1px solid var(--pt-border)!important;border-radius:5px!important;padding:1px 6px!important;
-  font-family:ui-monospace,'Cascadia Code',Consolas,monospace!important;font-size:12px!important;}
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace!important;font-size:12px!important;
+  word-break:break-all!important;overflow-wrap:anywhere!important;}
 .chat-core .message-row.bot-row .message pre{background:var(--pt-surface2)!important;
-  border:1px solid var(--pt-border)!important;border-radius:7px!important;padding:8px 10px!important;}
+  border:1px solid var(--pt-border)!important;border-radius:7px!important;padding:8px 10px!important;
+  overflow-x:auto!important;max-width:100%!important;}
+.evidence code,.evidence .prose code{word-break:break-all!important;overflow-wrap:anywhere!important;}
+.evidence .prose td{max-width:0!important;}
 .pt-metrics{display:flex;gap:8px;margin:0 0 10px 0;}
 .pt-metric{flex:1;background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
   border-radius:8px!important;padding:8px 10px!important;text-align:left!important;}
@@ -1540,7 +1544,7 @@ _MOBILE_HEAD = """<style>
     --pt-text:#111!important;--pt-muted:#444!important;--pt-border:#bbb!important;
     background:#fff!important;background-color:#fff!important;color:#111!important;}
   .pt-header,.pt-hero,.status-banner,.pt-guide,.rail-title,.pt-badges,.pt-hero-chips,
-  .accordion,[class*="accordion"],.console-tabs,.pt-inspector-tabs,.pt-topactions,.pt-nav,.pt-sessions,.pt-new,
+  .accordion,[class*="accordion"],.console-tabs,.pt-inspector-tabs,.pt-topactions,.pt-topbtn,.pt-nav,.pt-sessions,.pt-new,.chatbot,
   .rail,.step-btn,.preset-btn,.pt-empty,
   .stage-col .block.panel.padded,.block.stage.hide-container,
   textarea,.code-json,iframe,.file-preview,.upload-container,#chat-input,.chat-send{display:none!important;}
