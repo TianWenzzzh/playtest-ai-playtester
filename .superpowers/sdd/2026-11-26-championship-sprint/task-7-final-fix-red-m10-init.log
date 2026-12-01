@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import runpy; m=runpy.run_path('tests/m10_analyze.py'); m['test_replay_initialization_exhausts_budget_before_any_action']()
+                                                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "tests/m10_analyze.py", line 1014, in test_replay_initialization_exhausts_budget_before_any_action
+    assert env.calls == ["reset"]
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

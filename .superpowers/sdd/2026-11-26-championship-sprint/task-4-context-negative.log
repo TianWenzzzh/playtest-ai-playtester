@@ -1,0 +1,1 @@
+{"context_builder_calls": 1, "disclosure_rendered": true, "evidence_counts": {"accepted": 0, "rejected": 1, "submitted": 1}, "full_source_valid": true, "probe": "hidden_but_real_tile_source", "rejected_suggestions": [{"index": 0, "reason": "source_not_in_context"}], "rejected_text_rendered": false, "tile_visible_in_prompt": false}

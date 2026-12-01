@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m10_analyze.py", line 996, in <module>
+    fn()
+    ~~^^
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m10_analyze.py", line 75, in test_parse_valid
+    assert accepted.code_ref == "js/game_manager.js:9-9"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m10_analyze.py", line 996, in <module>
+    fn()
+    ~~^^
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m10_analyze.py", line 73, in test_parse_valid
+    assert len(r.suggestions) == 1 and not r.degraded
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

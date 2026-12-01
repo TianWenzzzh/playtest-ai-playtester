@@ -1,0 +1,3 @@
+release_inherits=True
+release_A_B_m11_m12=True
+real_fix_batch_absent=True

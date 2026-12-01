@@ -1,0 +1,43 @@
+
+== 1. 管辖面：glob 派生 + 防空转下限 ==
+  PASS  受管文件 ≥ 4 个（少于下限说明抽取器坏了，判红而不是在 0 行上打 ok）  [4 个: ['README.md', 'GSPP.md', 'integrate-in-20-lines.md', 'ui.py']]
+  PASS  每个受管文件都真的读得到  [4]
+
+== 2. 判据自身会开火：该红的那份必须红，该静的那份必须静 ==
+  PASS  🔴 判据 1 在植入句上开火  [['_m7_bad.md:1 含 任意 HTML5 游戏']]
+  PASS  🔴 判据 2 在裸『20 行』上开火  [['_m7_bad.md:1 开源 · 任意 HTML5 游戏 20 行接入（或 0 行降级接入）']]
+  PASS  判据 1 对『任意环境』的反向免责保持沉默（精确串，不是宽句式）  [[]]
+  PASS  判据 2 对『中位数 / 约 / 契约 / 示例』四种限定都保持沉默  [[]]
+
+== 3. 真实门面文件必须干净 ==
+  PASS  仓库门面里没有无界量词
+  PASS  门面里每个「20 行」都被限定成契约/目标
+
+== 4. 接线：只活在测试文件里的判据等于没写 ==
+  PASS  m7 已进 tools/certify.py 的步骤清单（fast 档就会跑它）  [命中 1 次]
+
+== 5. 成本类数字必须量过：限定词不是测量 ==
+  PASS  🔴 测量仪器在仓库里（公开 clone 必须能自己现读，不许只引仓外 raw/）  [tools/adapter_linecount.py]
+  PASS  仪器能现测且零抽取失败  [N=7 failures=0]
+  PASS  现测覆盖全部 13 个目标文件（块 + 零接入 ≥ 目标数，防静默漏一处）  [7 块 + 6 零接入]
+  PASS  🔴 判据 5 在『中位数 20 行』上开火，而判据 2 对它沉默（限定词≠量过）  [['_m7_cost_bad.md:1 「20 行」里的 20 不在现测集合 [0, 11, 12, 21, 23, 27, 29, 38, 40, 44, 48]']]
+  PASS  判据 5 对现测中位数 / 另一个量的『45 行启发式』/ 零接入『0 行』都沉默  [[]]
+  PASS  🔴 判据 5 咬住区间**下界**（5–48 里的 5 没量过，上界合法不许掩护它）  [['_m7_cost_range.md:1 「5–48 行」里的 5 不在现测集合 [0, 11, 12, 21, 23, 27, 29, 38, 40, 44, 48]']]
+  PASS  门面里每个成本类行数都等于现测值
+  PASS  🔴 凡作成本声明的门面文件都带现读命令（否则读者无从核对）  [[]]
+
+== 6. 门面引用的路径：公开 clone 拿不到的不许当证据引 ==
+  PASS  受管门面 ≥ 6 个（少于下限说明抽取器坏了，判红而不是在 0 处引用上打 ok）  [6 个: ['README.md', 'docs/integrate-in-20-lines.md', 'docs/offline-capture.md', 'protocol/GSPP.md', 'deploy/dgx-spark/README.md', 'playtest/ui.py']]
+  PASS  每个受管门面都真的读得到  [6]
+  PASS  🔴 .gitignore 的字面前缀集非空且含已知生成物（被清空 ⇒ 生成物会被误判成 OK）  [['.venv/', '__pycache__/', 'out/', '.pytest_cache/', 'dist/', 'build/', '.DS_Store', 'secrets.env', '.env', 'evidence/runs/', 'evidence/latest.json']]
+  PASS  生成物→生产者映射没腐坏（每个值至少有一个 token 是仓内真实文件）  [[]]
+  PASS  🔴 正对照：deploy/dgx-spark/ 里的 `bench.py` 判 OK（相对路径不许被误伤）  [classify=OK]
+  PASS  🔴 规则 A 在工作区件引用上开火  [['out/_m7_path_absent.md:1 `raw/audit/nope.log` 在公开 clone 里不存在（工作区件不许当证据引）']]
+  PASS  🔴 规则 B 在『生成物但同文件没点名生产者』上开火  [["out/_m7_path_gen.md:1 `out/benchmark.json` 是生成物，同文件没点名生产者 ('benchmark/run.py', 'benchmark.run')"]]
+  PASS  规则 B 对点名了生产者的同一句保持沉默  [[]]
+  PASS  🔴 未分类生成物既不点名生产者也不披露 ⇒ 红（覆盖下限，防新 artifact 静默溜过）  [['out/_m7_path_disc.md:1 `out/` 是未分类生成物：补进 GENERATED_BY 或显式披露 gitignore']]
+  PASS  对显式披露不分布的同一句保持沉默  [[]]
+  PASS  门面里没有 clone 拿不到的路径引用
+  PASS  门面里每个生成物都点名了生产者或显式披露不分布
+
+m7_outward_wording: 29/29 passed

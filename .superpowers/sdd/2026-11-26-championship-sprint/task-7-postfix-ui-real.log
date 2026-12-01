@@ -1,0 +1,39 @@
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\httpx\_urlparse.py", line 409, in normalize_port
+    port_as_int = int(port)
+ValueError: invalid literal for int() with base 10: ':1]'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    from playtest.ui import launch; launch(server_name='127.0.0.1', server_port=17867)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\AI游戏比赛\repo-upload-safety\playtest\ui.py", line 20, in <module>
+    import gradio as gr
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\gradio\__init__.py", line 3, in <module>
+    import gradio._simple_templates
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\gradio\_simple_templates\__init__.py", line 1, in <module>
+    from .simpledropdown import SimpleDropdown
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\gradio\_simple_templates\simpledropdown.py", line 7, in <module>
+    from gradio.components.base import Component, FormComponent
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\gradio\components\__init__.py", line 1, in <module>
+    from gradio.components.annotated_image import AnnotatedImage
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\gradio\components\annotated_image.py", line 14, in <module>
+    from gradio import processing_utils, utils
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\gradio\processing_utils.py", line 46, in <module>
+    sync_client = httpx.Client(transport=sync_transport)
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\httpx\_client.py", line 698, in __init__
+    URLPattern(key): None
+    ~~~~~~~~~~^^^^^
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\httpx\_utils.py", line 172, in __init__
+    url = URL(pattern)
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\httpx\_urls.py", line 117, in __init__
+    self._uri_reference = urlparse(url, **kwargs)
+                          ~~~~~~~~^^^^^^^^^^^^^^^
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\httpx\_urlparse.py", line 321, in urlparse
+    parsed_port: int | None = normalize_port(port, scheme)
+                              ~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "D:\AI游戏比赛\.venv\Lib\site-packages\httpx\_urlparse.py", line 411, in normalize_port
+    raise InvalidURL(f"Invalid port: {port!r}")
+httpx.InvalidURL: Invalid port: ':1]'

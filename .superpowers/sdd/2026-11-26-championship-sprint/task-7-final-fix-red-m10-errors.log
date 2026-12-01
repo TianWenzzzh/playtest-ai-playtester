@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import runpy; m=runpy.run_path('tests/m10_analyze.py'); m['test_degraded_http_error_redacts_raw_body'](); m['test_degraded_non_http_error_redacts_exception_message']()
+                                                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "tests/m10_analyze.py", line 237, in test_degraded_http_error_redacts_raw_body
+    assert report.degrade_reason == "HTTP 401"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

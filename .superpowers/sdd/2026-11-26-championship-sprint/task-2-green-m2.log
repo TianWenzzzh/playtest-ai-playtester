@@ -1,0 +1,52 @@
+== 0. 先拿到一个真实开火的复现包 ==
+  PASS  基线开火
+      unwinnable unwinnable@fa610641321a|terminals=2|horizon=12
+== 1. 锚点纪律：0 次与 2 次都必须炸 ==
+  PASS  源文件被复制而非原地改  [['index.html']]
+  PASS  锚点 0 次 被拒  [锚点出现 0 次，要求恰好 1 次：index.html :: '这一行在本文件里不存在']
+  PASS  锚点 2 次 被拒  [锚点出现 3 次，要求恰好 1 次：index.html :: 'G.platforms[G.idx + 1]']
+  PASS  空操作 被拒  [补丁是空操作（old == new），这类'修复'永远不会改变判据]
+== 2. 真补丁：缺陷消失 ==
+  PASS  修复闭环 ok  [缺陷判据不再开火; 补丁由人工提供，本次验证的是验证机器本身，不是模型的修复能力]
+     回归: {"seeds": 5, "defects": {}, "errors": 0}
+  PASS  其余种子无新缺陷  [{}]
+  PASS  报告里标明补丁来自人工
+== 3. 负控：改无关行时缺陷必须还在 ==
+  PASS  无关改动没有把它判绿  [缺陷仍存在：unwinnable; 补丁由人工提供，本次验证的是验证机器本身，不是模型的修复能力]
+  PASS  负控后缺陷仍在原位  [{'kind': 'unwinnable', 'first_seen_step': 88, 'signature': 'unwinnable@fa610641321a|terminals=2|horizon=12', 'detail': {'state': {'cooldown': 0, 'dead': False, 'hp': 1, 'level': 1, 'maxGap': 6, 'nextGap': 4, 'reach': 3, 'score': 13, 'total': 11, 'won': False}, 'horizon': 12, 'terminals_reachable': [{'hash': 'sha256:7c1e50031f9df3fd9c31b4baa868bde16b3c4bc2505b9baee62b1d6065e8068d', 'win': False, 'depth': 1, 'action': 'jump'}, {'hash': 'sha256:7c1e50031f9df3fd9c31b4baa868bde16b3c4bc2505b9baee62b1d6065e8068d', 'win': False, 'depth': 2, 'action': 'jump'}], 'note': '可达终局全部为失败结局：该局面已不可能通关'}}]
+== 4. LLM 生成器在无端点时如实返回 None，不编造补丁 ==
+  PASS  无端点时不产出补丁  [缺少配置: base_url,api_key]
+== 5. 「修好了」这个词的三条腿：回归必须进布尔值，不能只进备注 ==
+  PASS  植入回归 ⇒ 判红（旧代码这里会判绿）  [["引入回归：其余种子出现新缺陷 {'crash': 2}"]]
+  PASS  判红要说清是哪条腿  [["引入回归：其余种子出现新缺陷 {'crash': 2}"]]
+  PASS  其余种子跑炸也不算修好  [["其余种子有 3 局跑炸 —— 崩溃不是'修好了'的一部分"]]
+  PASS  缺陷仍在原位 ⇒ 判红
+  PASS  三条腿都过 ⇒ 判绿（正向对照，防我把判据写死成恒红）  [['缺陷判据不再开火']]
+  PASS  真夹具那一次仍然判绿（说明新布尔没被写死成恒红）  [缺陷判据不再开火; 补丁由人工提供，本次验证的是验证机器本身，不是模型的修复能力]
+  PASS  真夹具的回归读数干净  [{"seeds": 5, "defects": {}, "errors": 0}]
+== 6. 复现包 ingestion 结构校验：坏包干净拒绝，真实合法包仍接受 ==
+  PASS  缺 game 键被干净拒绝  [缺 game 对象（或类型错）]
+  PASS  缺 initial_state.seed 被干净拒绝  [缺 initial_state.seed（整数）]
+  PASS  缺 initial_state.hash 被干净拒绝  [缺 initial_state.hash（非空字符串）]
+  PASS  缺 actions 被干净拒绝  [缺 actions（非空动作序列）]
+  PASS  缺 defect.signature 被干净拒绝  [缺 defect.signature（非空字符串）]
+  PASS  game 类型错（非 dict）被干净拒绝  [缺 game 对象（或类型错）]
+  PASS  actions 类型错（非 list）被干净拒绝  [缺 actions（非空动作序列）]
+  PASS  空 actions 被干净拒绝  [缺 actions（非空动作序列）]
+  PASS  seed 类型错（非 int）被干净拒绝  [缺 initial_state.seed（整数）]
+  PASS  action 项缺 hash_after 被干净拒绝  [actions[0].hash_after 必须是字符串]
+  PASS  真实合法包仍被接受（正对照，防恒红把合法包也拒了）
+== 6b. UI ingestion（do_replay/do_fix）同样干净拒绝，不在坏包上开浏览器 ==
+  PASS  do_replay 缺 game 干净拒绝（不 KeyError 崩）  [复现包结构不完整：`缺 game 对象（或类型错）`]
+  PASS  do_fix 缺 game 干净拒绝（不裸崩）  [复现包结构不完整：`缺 game 对象（或类型错）`]
+== 6c. replay_repeat ingestion 同样干净拒绝坏包（堵 tools/replay_repeat.py:97 裸 json.loads 旁路） ==
+输入快照 dummy.har：15 B / sha256=0ef36482f5ea57d9…
+  PASS  replay_repeat 坏包干净拒绝（不 KeyError 裸崩）  [缺 initial_state 对象（或类型错）]
+输入快照 dummy.har：15 B / sha256=0ef36482f5ea57d9…
+  cee30306021d9582 第 1 遍 rc=0 1/1 hashes_match=True
+
+已写 D:\AI游戏比赛\repo-upload-safety\out\fix-work\schema\replay_repeat\repeat.json：1 枚包 × 1 遍；不一致 0 枚
+  PASS  replay_repeat 好包仍被接受（正对照，防恒红）  [rc=0]
+
+M2 修复闭环全部通过
+RC=0

@@ -1,0 +1,10 @@
+test_prompt_version_is_exposed_without_changing_proposer_name (__main__.SafetyTests.test_prompt_version_is_exposed_without_changing_proposer_name) ... ok
+test_safe_error_never_returns_exception_text (__main__.SafetyTests.test_safe_error_never_returns_exception_text) ... ok
+test_no_patch_with_client_failure_is_model_error_and_redacts_notes (__main__.BatchTests.test_no_patch_with_client_failure_is_model_error_and_redacts_notes) ... ok
+test_runtime_exception_with_http_failure_is_model_error (__main__.BatchTests.test_runtime_exception_with_http_failure_is_model_error) ... ok
+test_sample_exceptions_do_not_interrupt_batch_and_hide_messages (__main__.BatchTests.test_sample_exceptions_do_not_interrupt_batch_and_hide_messages) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.041s
+
+OK

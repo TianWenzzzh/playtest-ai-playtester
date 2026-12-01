@@ -1,0 +1,11 @@
+test_apply_patch_accepts_allowed_nested_source (tests.m12_fix_benchmark.SafetyTests.test_apply_patch_accepts_allowed_nested_source) ... ok
+test_apply_patch_rejects_untrusted_paths_without_external_writes (tests.m12_fix_benchmark.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) ... ok
+test_fix_rejects_external_patch_before_browser_verification (tests.m12_fix_benchmark.SafetyTests.test_fix_rejects_external_patch_before_browser_verification) ... ok
+test_prompt_version_is_exposed_without_changing_proposer_name (tests.m12_fix_benchmark.SafetyTests.test_prompt_version_is_exposed_without_changing_proposer_name) ... ok
+test_safe_error_never_returns_exception_text (tests.m12_fix_benchmark.SafetyTests.test_safe_error_never_returns_exception_text) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.134s
+
+OK
+m10 targeted: 8 PASS

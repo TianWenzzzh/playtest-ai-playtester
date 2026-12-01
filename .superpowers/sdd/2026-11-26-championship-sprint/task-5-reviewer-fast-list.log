@@ -1,0 +1,3 @@
+fast_count=14
+fast_names=['tests/m0_smoke.py', 'tests/m1_fallback.py', 'tests/m2_fix.py', 'tests/m3_mirror_semantics.py', 'tests/m4_certify.py', 'tests/m5_corpus.py', 'tests/m6_benchmark_note.py', 'tests/m7_outward_wording.py', 'tests/m8_llm_client.py', 'tests/m9_hashing.py', 'tests/m10_analyze.py', 'tests/m11_evidence.py', 'tests/m12_fix_benchmark.py', 'tools/corpus.py']
+fast_m11_m12=True

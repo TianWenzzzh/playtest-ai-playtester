@@ -1,0 +1,6 @@
+report_sections=OK
+source_hashes=OK
+recorded_rcs=OK
+test_counts=OK
+real_not_run_shape=OK
+fixer_scope=single_constant

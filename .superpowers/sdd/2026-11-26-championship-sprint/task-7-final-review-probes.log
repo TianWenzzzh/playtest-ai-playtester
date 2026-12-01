@@ -1,0 +1,53 @@
+{
+  "probe_constraints": {
+    "network": false,
+    "browser": false,
+    "real_model": false,
+    "certification": false
+  },
+  "upload_action_trace": {
+    "recorded_trace_present": true,
+    "worker_payload_keys": [
+      "defect",
+      "distinct_states",
+      "error",
+      "reached_over",
+      "reached_win",
+      "render_note",
+      "resources_blocked",
+      "steps"
+    ],
+    "worker_payload_has_action_trace": false,
+    "restored_has_action_trace": false,
+    "prompt_action_trace": true,
+    "accepted": 0,
+    "rejected": 1,
+    "rejection_reason": "behavior_trace_unavailable"
+  },
+  "analyzer_error_disclosure": {
+    "degraded": true,
+    "degrade_reason": "HTTPError 401: REVIEW_RAW_BODY_SECRET_MARKER",
+    "marker_in_degrade_reason": true,
+    "marker_in_rendered_report": true
+  },
+  "model_patch_escape": {
+    "outside_before": "OUTSIDE_BEFORE",
+    "outside_after": "OUTSIDE_AFTER",
+    "outside_file_modified": true,
+    "original_game_unchanged": true,
+    "fix_returned_ok": true,
+    "patch_path": "../../outside.txt"
+  },
+  "replay_budget": {
+    "configured_budget_seconds": 0.02,
+    "setup_sleep_seconds": 0.04,
+    "single_step_sleep_seconds": 0.06,
+    "elapsed_seconds": 0.1008,
+    "timed_out": true,
+    "replayed": false,
+    "level": "unverified",
+    "step_was_not_interrupted": true,
+    "setup_excluded_from_budget": true
+  }
+}
+ALL_REVIEW_PROBES_REPRODUCED

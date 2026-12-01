@@ -1,0 +1,61 @@
+test_completed_batch_uses_fresh_clients_delta_cost_and_pack_hashes (__main__.BatchTests.test_completed_batch_uses_fresh_clients_delta_cost_and_pack_hashes) ... ok
+test_empty_suite_is_not_run_not_zero_percent (__main__.BatchTests.test_empty_suite_is_not_run_not_zero_percent) ... ok
+test_no_patch_with_client_failure_is_model_error_and_redacts_notes (__main__.BatchTests.test_no_patch_with_client_failure_is_model_error_and_redacts_notes) ... ok
+test_runtime_exception_with_http_failure_is_model_error (__main__.BatchTests.test_runtime_exception_with_http_failure_is_model_error) ... ok
+test_sample_exceptions_do_not_interrupt_batch_and_hide_messages (__main__.BatchTests.test_sample_exceptions_do_not_interrupt_batch_and_hide_messages) ... ok
+test_unavailable_model_writes_not_run_without_browser_or_calls (__main__.BatchTests.test_unavailable_model_writes_not_run_without_browser_or_calls) ... ok
+test_all_fix_result_branches_are_classified (__main__.ClassificationTests.test_all_fix_result_branches_are_classified) ... ok
+test_cost_delta_and_average_use_delta_calls (__main__.ClassificationTests.test_cost_delta_and_average_use_delta_calls) ... ok
+test_denominator_includes_every_outcome_once (__main__.ClassificationTests.test_denominator_includes_every_outcome_once) ... ok
+test_empty_batch_has_no_success_rate (__main__.ClassificationTests.test_empty_batch_has_no_success_rate) ... ok
+test_outcome_counts_always_include_eight_categories (__main__.ClassificationTests.test_outcome_counts_always_include_eight_categories) ... ok
+test_apply_patch_accepts_allowed_nested_source (__main__.SafetyTests.test_apply_patch_accepts_allowed_nested_source) ... ok
+test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) ... ok
+test_fix_no_patch_redacts_client_error_in_notes_and_json (__main__.SafetyTests.test_fix_no_patch_redacts_client_error_in_notes_and_json) ... 
+  test_fix_no_patch_redacts_client_error_in_notes_and_json (__main__.SafetyTests.test_fix_no_patch_redacts_client_error_in_notes_and_json) (error='HTTPError 401: SYNTHETIC_PRIVATE_ERROR_BODY') ... FAIL
+  test_fix_no_patch_redacts_client_error_in_notes_and_json (__main__.SafetyTests.test_fix_no_patch_redacts_client_error_in_notes_and_json) (error='ConnectionError: SYNTHETIC_PRIVATE_ERROR_BODY') ... FAIL
+test_fix_rejects_external_patch_before_browser_verification (__main__.SafetyTests.test_fix_rejects_external_patch_before_browser_verification) ... ok
+test_prompt_version_is_exposed_without_changing_proposer_name (__main__.SafetyTests.test_prompt_version_is_exposed_without_changing_proposer_name) ... ok
+test_safe_error_never_returns_exception_text (__main__.SafetyTests.test_safe_error_never_returns_exception_text) ... ok
+test_one_bad_baseline_prevents_every_proposer_call (__main__.SuiteAndPreflightTests.test_one_bad_baseline_prevents_every_proposer_call) ... ok
+test_preflight_rejects_duplicate_and_missing_samples (__main__.SuiteAndPreflightTests.test_preflight_rejects_duplicate_and_missing_samples) ... ok
+test_preflight_rejects_each_required_mismatch (__main__.SuiteAndPreflightTests.test_preflight_rejects_each_required_mismatch) ... ok
+test_suite_is_frozen_ordered_and_hash_pinned (__main__.SuiteAndPreflightTests.test_suite_is_frozen_ordered_and_hash_pinned) ... ok
+test_valid_baselines_pass_preflight (__main__.SuiteAndPreflightTests.test_valid_baselines_pass_preflight) ... ok
+
+======================================================================
+FAIL: test_fix_no_patch_redacts_client_error_in_notes_and_json (__main__.SafetyTests.test_fix_no_patch_redacts_client_error_in_notes_and_json) (error='HTTPError 401: SYNTHETIC_PRIVATE_ERROR_BODY')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 484, in test_fix_no_patch_redacts_client_error_in_notes_and_json
+    self.assertEqual(result.notes, ["llm 未给出补丁", expected])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['llm 未给出补丁', 'HTTPError 401: SYNTHETIC_PRIVATE_ERROR_BODY'] != ['llm 未给出补丁', 'HTTP 401']
+
+First differing element 1:
+'HTTPError 401: SYNTHETIC_PRIVATE_ERROR_BODY'
+'HTTP 401'
+
+- ['llm 未给出补丁', 'HTTPError 401: SYNTHETIC_PRIVATE_ERROR_BODY']
++ ['llm 未给出补丁', 'HTTP 401']
+
+======================================================================
+FAIL: test_fix_no_patch_redacts_client_error_in_notes_and_json (__main__.SafetyTests.test_fix_no_patch_redacts_client_error_in_notes_and_json) (error='ConnectionError: SYNTHETIC_PRIVATE_ERROR_BODY')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 484, in test_fix_no_patch_redacts_client_error_in_notes_and_json
+    self.assertEqual(result.notes, ["llm 未给出补丁", expected])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['llm 未给出补丁', 'ConnectionError: SYNTHETIC_PRIVATE_ERROR_BODY'] != ['llm 未给出补丁', 'LLMClient']
+
+First differing element 1:
+'ConnectionError: SYNTHETIC_PRIVATE_ERROR_BODY'
+'LLMClient'
+
+- ['llm 未给出补丁', 'ConnectionError: SYNTHETIC_PRIVATE_ERROR_BODY']
++ ['llm 未给出补丁', 'LLMClient']
+
+----------------------------------------------------------------------
+Ran 22 tests in 0.455s
+
+FAILED (failures=2)

@@ -1,0 +1,16 @@
+PASS test_parse_valid
+PASS test_dataclass_defaults_preserve_positional_compatibility
+PASS test_reject_wrong_source_excerpt
+PASS test_reject_source_outside_context
+PASS test_reject_behavior_without_trace
+PASS test_reject_legacy_free_text_code_ref
+PASS test_reject_non_dict_suggestion
+PASS test_accept_behavior_evidence_from_episode_trace
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m10_analyze.py", line 1106, in <module>
+    fn()
+    ~~^^
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m10_analyze.py", line 158, in test_upload_worker_json_roundtrip_preserves_behavior_evidence
+    assert restored.action_trace == trace
+           ^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'types.SimpleNamespace' object has no attribute 'action_trace'

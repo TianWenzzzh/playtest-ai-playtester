@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<string>", line 44, in <module>
+    check("valid_source", [item(source_ref)], None, 1, [])
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<string>", line 42, in check
+    assert "REJECTED_PROBE_TEXT" not in A.render_report_md(report)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

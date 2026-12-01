@@ -1,0 +1,58 @@
+== 1. 探针注入与模式 ==
+  PASS  probe 模式 = registered  [registered]
+  PASS  动作空间非空  [jump,wait]
+  PASS  同种子 reset 得到同初始状态  [sha256:45ee77529c8ace09b]
+  PASS  换种子得到不同初始状态
+== 2. 确定性：同 (seed, 动作序列) 两次独立进程逐帧哈希全等 ==
+  PASS  两次独立浏览器实例的哈希序列逐值相等  [11 帧]
+     45ee77 7647aa 3f629e 3f629e fa6106 7c1e50 7c1e50 7c1e50 7c1e50 7c1e50 7c1e50
+== 3. 虚拟时钟真的在控制时间（不是墙钟） ==
+  PASS  不推进时时钟不动  [10]
+  PASS  时钟 advance(30) 恰好 +30 帧  [10->40]
+  PASS  env 推进规则可复现且不小于请求帧数  [[34, 34]]
+== 4. 种子真的在控制随机 ==
+  PASS  同种子 → 同平台布局
+  PASS  换种子 → 不同关卡布局
+== 5. 探索器开火 + 复现包回放校验 ==
+  PASS  探索器发现缺陷  [probes=1]
+  PASS  EpisodeResult 暴露原始动作轨迹  [trace=8 pack=8]
+     缺陷类型: unwinnable
+     签名: unwinnable@fa610641321a|terminals=2|horizon=12
+     证据: {"cooldown": 0, "dead": false, "hp": 1, "level": 1, "maxGap": 6, "nextGap": 4, "reach": 3, "score": 13, "total": 11, "won": false}
+     回放校验: {"replayed": true, "initial_hash_matched": true, "steps_matched": 8, "steps_total": 8, "hashes_match": true, "mismatch": null, "timed_out": false, "timeout_seconds": 120, "storage_injected": false, "determinism_class": {"level": "bit_reproducible", "claim": "同一 (初始状态, 种子, 动作序列) 在新实例里逐帧哈希全等"}}
+  PASS  复现包在新实例里逐帧哈希全等  [8/8]
+     落盘: D:\AI游戏比赛\repo-upload-safety\out\m0-cee30306021d9582.json
+== 5b. 包身份：pack_id 必须绑住输入，且两次独立录制给出同一枚 ==
+  PASS  同一 (url, seed, 策略) 两次独立录制 → pack_id 逐字相同  [cee30306021d9582 vs cee30306021d9582 · steps=8/8]
+  PASS  改 url → pack_id 必须变  [cee30306021d9582 vs a04b94093f9cad47]
+  PASS  改 seed → pack_id 必须变  [cee30306021d9582 vs 2bf2799646d37226]
+  PASS  改 动作序列 → pack_id 必须变  [cee30306021d9582 vs 43707946f9c530d6]
+  PASS  改 缺陷签名 → pack_id 必须变  [cee30306021d9582 vs e0f42f11993e760b]
+  PASS  改录制时间戳 → pack_id 不变（身份不随墙钟漂移）  [cee30306021d9582]
+== 6. 正对照：把间隙上限收到可跳距离以内，工具必须保持沉默 ==
+  PASS  可通关变体上零误报  [0/5 误报]
+== 7. 随机策略基线（对照表里的下限） ==
+  PASS  随机基线能跑完  [steps=5 states=5 defect=unwinnable]
+== 8. 策略层：语义启发式 + LLM 不可用时必须如实标注降级 ==
+  PASS  语义策略能跑完  [steps=4 defect=unwinnable]
+  PASS  LLM 策略在无端点时不崩
+  PASS  LLM 不可用被如实记进 trace  [LLM 全程不可用，本列实际等价于 curiosity]
+  PASS  LLM 臂仍产出可用结果（等价 curiosity）
+     降级原因: 缺少配置: base_url,api_key
+== 8b. LLM 记账：整局计数与三态降级由数出来的字段说话 ==
+  PASS  合法命中：degradation=none、hits 与 decision_count 等于整局步数、零回退  [{"degradation": "none", "llm_hits": 5, "llm_misses": 0, "fallbacks": 0, "decision_count": 5}]
+  PASS  非法动作：degradation=invalid_action、misses 与回退都计满、非法动作没被执行  [{"degradation": "invalid_action", "llm_hits": 0, "llm_misses": 4, "fallbacks": 4, "decision_count": 4}]
+  PASS  端点不在：degradation=endpoint_unavailable、零调用、整局都算回退  [{"degradation": "endpoint_unavailable", "llm_hits": 0, "llm_misses": 0, "fallbacks": 3, "decision_count": 3, "calls": {"calls": 0, "failures": 0}}]
+  PASS  预算用完：前 2 步算命中、后 3 步计入 cap_skipped、降级为 decision_cap  [{"degradation": "decision_cap", "llm_hits": 2, "llm_misses": 0, "fallbacks": 3, "decision_count": 5, "cap_skipped": 3}]
+== 9. 渲染后端自证：软件渲染必须报警，且仪器不许改动被测游戏 ==
+  PASS  探针报得出渲染后端  [{"webgl": true, "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)", "vendor": "Google Inc. (Go]
+  PASS  环境量已归集成报警句
+  PASS  本机是软件渲染 ⇒ 必须正在报警  [🔴 软件渲染（`ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)),]
+  PASS  重复读渲染后端不改变状态哈希  [sha256:99e42 vs sha256:99e42 · renderer=ANGLE (Google, Vulkan 1.3.0 (SwiftShader]
+  PASS  渲染后端读数跨调用一致（环境量该有的样子）
+  PASS  植入 SwiftShader ⇒ 分类器开火  [🔴 软件渲染（`ANGLE (Google, Vulkan 0.0.0 (SwiftShader, llvmpipe)`]
+  PASS  真 GPU ⇒ 分类器沉默
+  PASS  掩码串 ⇒ 降档而不是沉默  [⚠️ 只拿到掩码后的 renderer 串 ⇒ 是否软件渲染判不准，强度降一档]
+  PASS  空读数不许编出一句报警
+
+M0 全部通过

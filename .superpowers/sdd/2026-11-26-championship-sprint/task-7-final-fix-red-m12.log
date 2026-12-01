@@ -1,0 +1,190 @@
+test_completed_batch_uses_fresh_clients_delta_cost_and_pack_hashes (__main__.BatchTests.test_completed_batch_uses_fresh_clients_delta_cost_and_pack_hashes) ... ok
+test_empty_suite_is_not_run_not_zero_percent (__main__.BatchTests.test_empty_suite_is_not_run_not_zero_percent) ... ok
+test_no_patch_with_client_failure_is_model_error_and_redacts_notes (__main__.BatchTests.test_no_patch_with_client_failure_is_model_error_and_redacts_notes) ... ok
+test_runtime_exception_with_http_failure_is_model_error (__main__.BatchTests.test_runtime_exception_with_http_failure_is_model_error) ... ok
+test_sample_exceptions_do_not_interrupt_batch_and_hide_messages (__main__.BatchTests.test_sample_exceptions_do_not_interrupt_batch_and_hide_messages) ... ok
+test_unavailable_model_writes_not_run_without_browser_or_calls (__main__.BatchTests.test_unavailable_model_writes_not_run_without_browser_or_calls) ... ok
+test_all_fix_result_branches_are_classified (__main__.ClassificationTests.test_all_fix_result_branches_are_classified) ... ok
+test_cost_delta_and_average_use_delta_calls (__main__.ClassificationTests.test_cost_delta_and_average_use_delta_calls) ... ok
+test_denominator_includes_every_outcome_once (__main__.ClassificationTests.test_denominator_includes_every_outcome_once) ... ok
+test_empty_batch_has_no_success_rate (__main__.ClassificationTests.test_empty_batch_has_no_success_rate) ... ok
+test_outcome_counts_always_include_eight_categories (__main__.ClassificationTests.test_outcome_counts_always_include_eight_categories) ... ok
+test_apply_patch_accepts_allowed_nested_source (__main__.SafetyTests.test_apply_patch_accepts_allowed_nested_source) ... ERROR
+test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) ... 
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='traversal') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='absolute') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='backslash') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='windows_drive') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='empty_segment') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='dot_segment') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='not_allowed') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='empty') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='dot') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='parent') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='nul') ... ERROR
+  test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='non_string') ... ERROR
+test_fix_rejects_external_patch_before_browser_verification (__main__.SafetyTests.test_fix_rejects_external_patch_before_browser_verification) ... FAIL
+test_prompt_version_is_exposed_without_changing_proposer_name (__main__.SafetyTests.test_prompt_version_is_exposed_without_changing_proposer_name) ... ok
+test_safe_error_never_returns_exception_text (__main__.SafetyTests.test_safe_error_never_returns_exception_text) ... ok
+test_one_bad_baseline_prevents_every_proposer_call (__main__.SuiteAndPreflightTests.test_one_bad_baseline_prevents_every_proposer_call) ... ok
+test_preflight_rejects_duplicate_and_missing_samples (__main__.SuiteAndPreflightTests.test_preflight_rejects_duplicate_and_missing_samples) ... ok
+test_preflight_rejects_each_required_mismatch (__main__.SuiteAndPreflightTests.test_preflight_rejects_each_required_mismatch) ... ok
+test_suite_is_frozen_ordered_and_hash_pinned (__main__.SuiteAndPreflightTests.test_suite_is_frozen_ordered_and_hash_pinned) ... ok
+test_valid_baselines_pass_preflight (__main__.SuiteAndPreflightTests.test_valid_baselines_pass_preflight) ... ok
+
+======================================================================
+ERROR: test_apply_patch_accepts_allowed_nested_source (__main__.SafetyTests.test_apply_patch_accepts_allowed_nested_source)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 404, in test_apply_patch_accepts_allowed_nested_source
+    apply_patch(staged, {"path": "js/nested/game.js", "old": "before", "new": "after"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/nested/game.js"})
+                ^^^^^^^^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='traversal')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='absolute')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='backslash')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='windows_drive')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='empty_segment')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='dot_segment')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='not_allowed')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='empty')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='dot')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='parent')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='nul')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+ERROR: test_apply_patch_rejects_untrusted_paths_without_external_writes (__main__.SafetyTests.test_apply_patch_rejects_untrusted_paths_without_external_writes) (path='non_string')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 436, in test_apply_patch_rejects_untrusted_paths_without_external_writes
+    apply_patch(staged, {"path": path, "old": "BEFORE", "new": "AFTER"},
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                {"js/game.js"})
+                ^^^^^^^^^^^^^^^
+TypeError: apply_patch() takes 2 positional arguments but 3 were given
+
+======================================================================
+FAIL: test_fix_rejects_external_patch_before_browser_verification (__main__.SafetyTests.test_fix_rejects_external_patch_before_browser_verification)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m12_fix_benchmark.py", line 459, in test_fix_rejects_external_patch_before_browser_verification
+    with self.assertRaises(ValueError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: ValueError not raised
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.129s
+
+FAILED (failures=1, errors=13)

@@ -1,0 +1,23 @@
+PASS 2048 分析完成并诚实降级 []
+PASS tiny clicker 上传分析完成 [条复现记录	无	作者确认：confirmed
+作品 O（脱敏代号）	0 条缺陷	0 条复现记录	无	作者确认：confirmed
+
+🔴 6 条已公开主张全部撤回（复核判定为仪器假阳性，不是游戏缺陷）；逐枚成因、证据形态与仪器修复见 evidence/ledger/2026-11-08_ui_dead_end_withdrawal.json。表内计数是撤回后的现读。
+
+PlayTest · 录屏不是证据，可复现才是 · MIT · evidence/corpus.json 现读]
+PASS blocky 扫描发现 unwinnable []
+PASS 复现包可下载且 schema 正确 [200]
+PASS blocky replay 通过 []
+PASS 坏包明确拒绝 [rmed
+
+🔴 6 条已公开主张全部撤回（复核判定为仪器假阳性，不是游戏缺陷）；逐枚成因、证据形态与仪器修复见 evidence/ledger/2026-11-08_ui_dead_end_withdrawal.json。表内计数是撤回后的现读。
+
+PlayTest · 录屏不是证据，可复现才是 · MIT · evidence/corpus.json 现读]
+PASS 合法证据建议可见 []
+PASS 证据源码无实体转义残留 []
+PASS 非法建议整条丢弃 []
+PASS 拒绝数量如实披露 []
+PASS 390px 页面无横向溢出 [{'scrollWidth': 390, 'clientWidth': 390}]
+PASS 390px 量尺正对照确实开火 [{'scrollWidth': 2000, 'clientWidth': 390}]
+PASS 浏览器 console/pageerror 为空 [[]]
+ARTIFACTS D:\AI游戏比赛\repo-upload-safety\out\task7-ui\20261126-062350-34404

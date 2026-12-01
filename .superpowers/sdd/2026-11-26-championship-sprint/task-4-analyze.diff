@@ -1,0 +1,132 @@
+diff --git a/.superpowers/sdd/2026-11-26-championship-sprint/task-4-before/playtest/analyze.py b/playtest/analyze.py
+index 6e5fbf4..01e77e6 100644
+--- a/.superpowers/sdd/2026-11-26-championship-sprint/task-4-before/playtest/analyze.py
++++ b/playtest/analyze.py
+@@ -1,18 +1,19 @@
+ """创作者面游戏分析：读码＋试玩观察 → LLM 人话体检报告。
+ 
+ 诚实口径（不可削弱）：
+-  · 优化建议是 LLM 主观产出，每条标「AI 建议·供参考」，且必须带 code_ref（空则丢弃，防空泛幻觉）。
++  · 优化建议是 LLM 主观产出，每条标「AI 建议·供参考」，且只展示引用已核验的真实源码或动作轨迹。
+   · 确定性报错/崩溃单独分区（来自 run_episode.defect，可复现）；无则如实写「未发现」（诚实负）。
+   · 模型端点不可用 → degraded 标注，不伪装实跑。
+   · 不冒领「AI 更会发现缺陷／试玩臂语义增量」（#36 实测负）。
+ """
+ from __future__ import annotations
+ 
++import json
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any
+ 
+-from .evidence import numbered_sources, source_files
++from .evidence import _numbered_sources_with_context, source_files, validate_evidence
+ from .llm import LLMClient, parse_json_object
+ 
+ CATEGORIES = ("玩法", "平衡", "UX", "代码")
+@@ -25,6 +26,8 @@ class Suggestion:
+     suggestion: str
+     priority: str
+     code_ref: str
++    evidence: dict[str, Any] = field(default_factory=dict)
++    evidence_text: str = ""
+ 
+ 
+ @dataclass
+@@ -36,6 +39,8 @@ class AnalysisReport:
+     degraded: bool = False
+     degrade_reason: str = ""
+     unconfigured: bool = False
++    rejected_suggestions: list[dict[str, Any]] = field(default_factory=list)
++    evidence_counts: dict[str, int] = field(default_factory=dict)
+ 
+ 
+ def _read_sources(game_dir: Path, limit: int = 22000) -> str:
+@@ -46,11 +51,18 @@ def _read_sources(game_dir: Path, limit: int = 22000) -> str:
+ 
+ def _prompt(sources: str, obs: dict) -> list:
+     sys = ("你是资深游戏优化顾问。基于游戏源码与 AI 试玩观察，给出具体、可落地的优化建议。"
+-           "只输出 JSON。每条建议必须带 code_ref（具体 文件:行 或 试玩第N步观察到的行为），不得空泛。"
++           "只输出 JSON。每条建议必须带 evidence，不得输出 code_ref，不得空泛。"
+            "category 限于 玩法/平衡/UX/代码。建议是主观参考，不是缺陷断言。")
+-    usr = (f"游戏源码:\n{sources}\n\nAI 试玩观察:\n{obs}\n\n"
++    usr = (f"游戏源码:\n{sources}\n\nAI 试玩观察:\n{json.dumps(obs, ensure_ascii=False)}\n\n"
++           "evidence 只能是以下两种精确 JSON 形状之一：\n"
++           '{"type": "source", "path": "js/game_manager.js", "line_start": 9, '
++           '"line_end": 9, "excerpt": ""}\n'
++           '{"type": "behavior", "start_step": 1, "end_step": 1, "relation": "changed"}\n'
++           "源码 excerpt 必须逐字复制完整编号行中 `行号: ` 后的内容，保留缩进与空行，不含行号。"
++           "behavior 的 start_step/end_step 使用从 1 开始的实际录制步骤；relation 只能是 changed 或 unchanged。"
++           "只能引用上面实际显示的源码和 action_trace 中真实连续的动作；不得编造动作或哈希。\n"
+            '输出 JSON: {"summary":"一句话人话总结","suggestions":[{"category":"","problem":"",'
+-           '"suggestion":"","priority":"高/中/低","code_ref":""}]}')
++           '"suggestion":"","priority":"高/中/低","evidence":{}}]}')
+     return [{"role": "system", "content": sys}, {"role": "user", "content": usr}]
+ 
+ 
+@@ -68,9 +80,11 @@ def analyze_game(game_dir: Path, episode: Any, client: LLMClient) -> AnalysisRep
+                               detected_issues=detected, play_stats=stats,
+                               degraded=True, degrade_reason=client.cfg.reason_unavailable(),
+                               unconfigured=True)
++    source_text, source_context = _numbered_sources_with_context(source_files(game_dir))
+     obs = {"stats": stats, "defect": detected[0] if detected else None,
+-           "render_note": getattr(episode, "render_note", "") if episode else ""}
+-    raw = client.complete(_prompt(numbered_sources(source_files(game_dir)), obs), force_json=True, max_tokens=2000)
++           "render_note": getattr(episode, "render_note", "") if episode else "",
++           "action_trace": getattr(episode, "action_trace", []) if episode else []}
++    raw = client.complete(_prompt(source_text, obs), force_json=True, max_tokens=2000)
+     data = parse_json_object(raw)
+     if data is None:
+         # 端点可用但调用失败（超时/HTTPError）或返回无法解析 ⇒ 降级标注，不静默空报告伪装实跑。
+@@ -78,15 +92,25 @@ def analyze_game(game_dir: Path, episode: Any, client: LLMClient) -> AnalysisRep
+         return AnalysisReport(summary="（模型调用失败，仅给出确定性检测；优化建议暂不可用）",
+                               detected_issues=detected, play_stats=stats,
+                               degraded=True, degrade_reason=str(err)[:120])
++    submitted = data.get("suggestions", [])
++    if not isinstance(submitted, list):
++        submitted = []
+     suggestions = []
+-    for s in data.get("suggestions", []):
+-        if not isinstance(s, dict) or not s.get("code_ref"):
++    rejected_suggestions = []
++    for i, item in enumerate(submitted):
++        ref = item.get("evidence") if isinstance(item, dict) else None
++        result = validate_evidence(ref, source_context, obs["action_trace"])
++        if not result.valid:
++            rejected_suggestions.append({"index": i, "reason": result.reason})
+             continue
+-        suggestions.append(Suggestion(str(s.get("category", "代码")), str(s.get("problem", "")),
+-                                      str(s.get("suggestion", "")), str(s.get("priority", "中")),
+-                                      str(s.get("code_ref", ""))))
++        suggestions.append(Suggestion(str(item.get("category", "代码")), str(item.get("problem", "")),
++                                      str(item.get("suggestion", "")), str(item.get("priority", "中")),
++                                      result.display, evidence=ref, evidence_text=result.display))
++    evidence_counts = {"submitted": len(submitted), "accepted": len(suggestions),
++                       "rejected": len(rejected_suggestions)}
+     return AnalysisReport(summary=str(data.get("summary", "")), detected_issues=detected,
+-                          suggestions=suggestions, play_stats=stats)
++                          suggestions=suggestions, play_stats=stats,
++                          rejected_suggestions=rejected_suggestions, evidence_counts=evidence_counts)
+ 
+ 
+ def render_report_md(r: AnalysisReport, *, trial_completed: bool = True) -> str:
+@@ -111,7 +135,17 @@ def render_report_md(r: AnalysisReport, *, trial_completed: bool = True) -> str:
+             lines.append(f"- ⚠️ 模型调用失败，优化建议暂不可用（{r.degrade_reason}）。")
+     elif r.suggestions:
+         for s in r.suggestions:
+-            lines.append(f"- **[{s.category}·{s.priority}]** {s.problem} → {s.suggestion}（`{s.code_ref}`）")
++            lines.append(f"- **[{s.category}·{s.priority}]** {s.problem} → {s.suggestion}")
++            lines.append("")
++            lines.append("  依据已核验：")
++            lines.append("")
++            for line in (s.evidence_text or s.code_ref).splitlines():
++                lines.append(f"    {line}" if line else "")
++            lines.append("")
+     else:
+         lines.append("- 本次未产出具体建议。")
++    rejected = r.evidence_counts.get("rejected", len(r.rejected_suggestions))
++    if rejected:
++        lines.append("")
++        lines.append(f"另有 {rejected} 条建议因引用无法核验已丢弃（不会作为事实展示）。")
+     return "\n".join(lines)
+\ No newline at end of file

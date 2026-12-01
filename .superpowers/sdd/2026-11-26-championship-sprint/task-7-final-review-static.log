@@ -1,0 +1,12 @@
+package_sha256 88980feb1af66ecf4196290c508a06be411c7a11e995494425e7a8c12ffc4258
+manifest_entries 19
+candidate_hash_mismatches []
+fast steps 14 m11 1 m12 1
+full steps 16 m11 1 m12 1
+release steps 35 m11 2 m12 2
+full_prefix_equals_fast True
+release_A_equals_full True
+release_B_equals_full True
+real_fix_batch_absent True
+git_head 157941ec35d525adea1d2d53ce5e4485492567e2
+STATIC_REVIEW_VERIFICATION=PASS

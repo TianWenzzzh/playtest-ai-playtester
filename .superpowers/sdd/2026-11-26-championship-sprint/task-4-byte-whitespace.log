@@ -1,0 +1,4 @@
+PASS playtest/analyze.py bytes=8208 final_newline=False
+PASS tests/m10_analyze.py bytes=43122 final_newline=False
+PASS playtest/evidence.py bytes=6369 final_newline=True
+PASS tests/m11_evidence.py bytes=10648 final_newline=True

@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import runpy; m=runpy.run_path('tests/m10_analyze.py'); m['test_replay_timeout_wording_is_cooperative_not_hard_deadline'](); m['test_replay_initialization_exhausts_budget_before_any_action']()
+                                                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "tests/m10_analyze.py", line 936, in test_replay_timeout_wording_is_cooperative_not_hard_deadline
+    assert "回放超过 120 秒预算，动作循环已停止" in md
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError

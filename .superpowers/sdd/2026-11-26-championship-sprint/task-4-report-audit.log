@@ -1,0 +1,5 @@
+PASS embedded diff exact task-4-analyze.diff
+PASS embedded diff exact task-4-m10.diff
+PASS recorded RC matrix 12
+PASS source hashes 4
+TASK4_REPORT_AUDIT_PASS

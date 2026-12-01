@@ -1,0 +1,2 @@
+D:\AI游戏比赛\repo-upload-safety\playtest\ui.py:721: UserWarning: The parameters have been moved from the Blocks constructor to the launch() method in Gradio 6.0: head. Please pass these parameters to launch() instead.
+  with gr.Blocks(title="PlayTest · AI 试玩员", head=_MOBILE_HEAD, delete_cache=(300, 1800)) as demo:

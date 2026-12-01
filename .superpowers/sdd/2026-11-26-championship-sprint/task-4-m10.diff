@@ -1,0 +1,210 @@
+diff --git a/.superpowers/sdd/2026-11-26-championship-sprint/task-4-before/tests/m10_analyze.py b/tests/m10_analyze.py
+index be2123d..1f32a18 100644
+--- a/.superpowers/sdd/2026-11-26-championship-sprint/task-4-before/tests/m10_analyze.py
++++ b/tests/m10_analyze.py
+@@ -1,22 +1,31 @@
+-"""m10 · 创作者面游戏分析（analyze_game）：解析/空code_ref丢弃/降级/报告标注。"""
++"""m10 · 创作者面游戏分析：结构化证据、逐条配平、降级与安全报告渲染。"""
++import json
+ import os
+ import pathlib
+ import sys
++from types import SimpleNamespace
+ 
+ # 强制清 NO_PROXY：环境若含 [::1] 会让 gradio import 时 httpx 解析端口崩（InvalidURL ':1]'）。
+ # 上传验证测试 import playtest.ui（含 gradio），须在 import 前覆盖而非 setdefault。
+ os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+ os.environ["no_proxy"] = "127.0.0.1,localhost"
+ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+-from playtest.analyze import analyze_game, render_report_md
++from playtest.analyze import AnalysisReport, Suggestion, analyze_game, render_report_md
+ 
+ GAMES = pathlib.Path(__file__).resolve().parent.parent / "games" / "2048" / "original"
++SOURCE_EVIDENCE = {
++    "type": "source", "path": "js/game_manager.js", "line_start": 9, "line_end": 9,
++    "excerpt": '  this.inputManager.on("move", this.move.bind(this));',
++}
++SOURCE_DISPLAY = ('js/game_manager.js:9-9\n'
++                  '  this.inputManager.on("move", this.move.bind(this));')
+ 
+ 
+ class FakeClient:
+     def __init__(self, payload, available=True):
+         self._payload = payload
+         self.last_max_tokens = None
++        self.last_messages = None
+         self.cfg = type("C", (), {
+             "available": lambda self: available,
+             "reason_unavailable": lambda self: "缺 base_url/api_key",
+@@ -24,25 +33,153 @@ class FakeClient:
+ 
+     def complete(self, messages, force_json=False, max_tokens=None):
+         self.last_max_tokens = max_tokens
++        self.last_messages = messages
+         return self._payload
+ 
+ 
+-GOOD = ('{"summary":"一个数字合并 puzzle","suggestions":[{"category":"UX","problem":"无撤销",'
+-        '"suggestion":"加撤销按钮","priority":"中","code_ref":"js/game_manager.js:move"}]}')
++def source_item(evidence=None, *, problem="重开入口可以更明显", suggestion="在游戏面板中突出重开按钮"):
++    return {"category": "UX", "problem": problem, "suggestion": suggestion, "priority": "中",
++            "evidence": SOURCE_EVIDENCE if evidence is None else evidence}
++
++
++def payload(*suggestions):
++    return json.dumps({"summary": "一个数字合并 puzzle", "suggestions": list(suggestions)},
++                      ensure_ascii=False)
++
++
++GOOD = payload(source_item())
++REJECTION_DISCLOSURE = "另有 {n} 条建议因引用无法核验已丢弃（不会作为事实展示）。"
++
++
++def fake_episode(trace):
++    return SimpleNamespace(steps=len(trace), distinct_states=2, reached_over=False,
++                           reached_win=False, defect=None, render_note="", action_trace=trace)
++
++
++def assert_rejected(item, reason, rejected_text, *, episode=None):
++    r = analyze_game(GAMES, episode, FakeClient(payload(item)))
++    assert r.suggestions == []
++    assert r.evidence_counts == {"submitted": 1, "accepted": 0, "rejected": 1}
++    assert r.rejected_suggestions == [{"index": 0, "reason": reason}]
++    md = render_report_md(r)
++    assert rejected_text not in md
++    assert REJECTION_DISCLOSURE.format(n=1) in md
++    assert "本次未产出具体建议" in md
+ 
+ 
+ def test_parse_valid():
+     r = analyze_game(GAMES, None, FakeClient(GOOD))
+     assert r.summary == "一个数字合并 puzzle"
+-    assert len(r.suggestions) == 1 and r.suggestions[0].code_ref
+-    assert not r.degraded
++    assert len(r.suggestions) == 1 and not r.degraded
++    accepted = r.suggestions[0]
++    assert accepted.code_ref == SOURCE_DISPLAY
++    assert accepted.evidence == SOURCE_EVIDENCE
++    assert accepted.evidence_text == SOURCE_DISPLAY
++    assert r.evidence_counts == {"submitted": 1, "accepted": 1, "rejected": 0}
++    assert r.rejected_suggestions == []
+ 
+ 
+-def test_drop_empty_coderef():
+-    bad = ('{"summary":"x","suggestions":[{"category":"UX","problem":"p","suggestion":"s",'
+-           '"priority":"低","code_ref":""}]}')
+-    r = analyze_game(GAMES, None, FakeClient(bad))
+-    assert r.suggestions == []
++def test_dataclass_defaults_preserve_positional_compatibility():
++    suggestion = Suggestion("UX", "p", "s", "中", "ref")
++    assert suggestion.evidence == {} and suggestion.evidence_text == ""
++    report = AnalysisReport("summary", ["issue"], [suggestion], {"steps": 1}, True, "reason", True)
++    assert report.degraded and report.unconfigured
++    assert report.rejected_suggestions == [] and report.evidence_counts == {}
++
++
++def test_reject_wrong_source_excerpt():
++    evidence = dict(SOURCE_EVIDENCE, excerpt='  this.inputManager.on("move", this.move);')
++    assert_rejected(source_item(evidence, problem="被拒错误摘录问题", suggestion="被拒错误摘录建议"),
++                    "source_excerpt_mismatch", "被拒错误摘录")
++
++
++def test_reject_source_outside_context():
++    evidence = dict(SOURCE_EVIDENCE, path="js/not_shown.js")
++    assert_rejected(source_item(evidence, problem="被拒未知路径问题", suggestion="被拒未知路径建议"),
++                    "source_not_in_context", "被拒未知路径")
++
++
++def test_reject_behavior_without_trace():
++    evidence = {"type": "behavior", "start_step": 1, "end_step": 1, "relation": "changed"}
++    assert_rejected(source_item(evidence, problem="被拒无轨迹问题", suggestion="被拒无轨迹建议"),
++                    "behavior_trace_unavailable", "被拒无轨迹")
++
++
++def test_reject_legacy_free_text_code_ref():
++    item = source_item(problem="被拒旧引用问题", suggestion="被拒旧引用建议")
++    del item["evidence"]
++    item["code_ref"] = "js/game_manager.js:move"
++    assert_rejected(item, "missing_evidence", "被拒旧引用")
++
++
++def test_reject_non_dict_suggestion():
++    assert_rejected("被拒非字典建议", "missing_evidence", "被拒非字典建议")
++
++
++def test_accept_behavior_evidence_from_episode_trace():
++    trace = [{"i": 0, "action": "wait", "hash_before": "sha256:a", "hash_after": "sha256:a"}]
++    evidence = {"type": "behavior", "start_step": 1, "end_step": 1, "relation": "unchanged"}
++    item = source_item(evidence, problem="等待时画面未变化", suggestion="补充等待反馈")
++    client = FakeClient(payload(item))
++    r = analyze_game(GAMES, fake_episode(trace), client)
++    assert r.evidence_counts == {"submitted": 1, "accepted": 1, "rejected": 0}
++    assert r.rejected_suggestions == [] and len(r.suggestions) == 1
++    display = "steps 1-1 (unchanged): wait; sha256:a -> sha256:a"
++    assert r.suggestions[0].code_ref == display
++    assert r.suggestions[0].evidence_text == display
++    md = render_report_md(r)
++    assert "依据已核验" in md and f"\n    {display}" in md
++    prompt = client.last_messages[1]["content"]
++    assert '"action_trace": [' in prompt and '"action": "wait"' in prompt
++    assert '"type": "source"' in prompt and '"type": "behavior"' in prompt
++    assert '"start_step": 1' in prompt and '"relation": "changed"' in prompt
++    assert "不得编造" in prompt
++
++
++def test_mixed_suggestions_balance_and_render_only_verified_evidence():
++    wrong = source_item(dict(SOURCE_EVIDENCE, excerpt="wrong"),
++                        problem="被拒混合错误摘录问题", suggestion="被拒混合错误摘录建议")
++    unknown = source_item(dict(SOURCE_EVIDENCE, path="missing.js"),
++                          problem="被拒混合未知路径问题", suggestion="被拒混合未知路径建议")
++    no_trace = source_item({"type": "behavior", "start_step": 1, "end_step": 1,
++                            "relation": "changed"},
++                           problem="被拒混合无轨迹问题", suggestion="被拒混合无轨迹建议")
++    legacy = source_item(problem="被拒混合旧引用问题", suggestion="被拒混合旧引用建议")
++    del legacy["evidence"]
++    legacy["code_ref"] = "js/game_manager.js:move"
++    r = analyze_game(GAMES, None, FakeClient(payload(
++        source_item(problem="已核验重开入口问题", suggestion="已核验突出重开按钮"),
++        wrong, unknown, no_trace, legacy, "被拒混合非字典建议")))
++    assert r.evidence_counts == {"submitted": 6, "accepted": 1, "rejected": 5}
++    assert r.rejected_suggestions == [
++        {"index": 1, "reason": "source_excerpt_mismatch"},
++        {"index": 2, "reason": "source_not_in_context"},
++        {"index": 3, "reason": "behavior_trace_unavailable"},
++        {"index": 4, "reason": "missing_evidence"},
++        {"index": 5, "reason": "missing_evidence"},
++    ]
++    assert all(set(row) == {"index", "reason"} for row in r.rejected_suggestions)
++    md = render_report_md(r)
++    assert "已核验重开入口问题" in md and "已核验突出重开按钮" in md
++    assert "依据已核验" in md
++    assert "\n    " + SOURCE_DISPLAY.replace("\n", "\n    ") in md
++    assert "被拒混合" not in md
++    assert REJECTION_DISCLOSURE.format(n=5) in md
++
++
++def test_report_indents_untrusted_source_evidence_as_code():
++    import tempfile
++
++    with tempfile.TemporaryDirectory() as td:
++        root = pathlib.Path(td)
++        excerpt = '<img src=x onerror="alert(1)">'
++        (root / "upload.html").write_text(excerpt + "\n", encoding="utf-8")
++        evidence = {"type": "source", "path": "upload.html", "line_start": 1,
++                    "line_end": 1, "excerpt": excerpt}
++        r = analyze_game(root, None, FakeClient(payload(source_item(evidence))))
++        md = render_report_md(r)
++        assert r.evidence_counts == {"submitted": 1, "accepted": 1, "rejected": 0}
++        assert f"\n    upload.html:1-1\n    {excerpt}" in md
+ 
+ 
+ def test_degraded_when_unavailable():
+@@ -66,7 +203,7 @@ def test_degraded_on_complete_none():
+ def test_report_md_labels_advice():
+     r = analyze_game(GAMES, None, FakeClient(GOOD))
+     md = render_report_md(r)
+-    assert "供参考" in md and "撤销" in md
++    assert "供参考" in md and "重开" in md
+ 
+ 
+ def test_report_md_honest_negative():

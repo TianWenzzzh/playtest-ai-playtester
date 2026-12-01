@@ -1,0 +1,23 @@
+== 1. 探针注入与模式 ==
+  PASS  probe 模式 = registered  [registered]
+  PASS  动作空间非空  [jump,wait]
+  PASS  同种子 reset 得到同初始状态  [sha256:45ee77529c8ace09b]
+  PASS  换种子得到不同初始状态
+== 2. 确定性：同 (seed, 动作序列) 两次独立进程逐帧哈希全等 ==
+  PASS  两次独立浏览器实例的哈希序列逐值相等  [11 帧]
+     45ee77 7647aa 3f629e 3f629e fa6106 7c1e50 7c1e50 7c1e50 7c1e50 7c1e50 7c1e50
+== 3. 虚拟时钟真的在控制时间（不是墙钟） ==
+  PASS  不推进时时钟不动  [10]
+  PASS  时钟 advance(30) 恰好 +30 帧  [10->40]
+  PASS  env 推进规则可复现且不小于请求帧数  [[34, 34]]
+== 4. 种子真的在控制随机 ==
+  PASS  同种子 → 同平台布局
+  PASS  换种子 → 不同关卡布局
+== 5. 探索器开火 + 复现包回放校验 ==
+  PASS  探索器发现缺陷  [probes=1]
+Traceback (most recent call last):
+  File "D:\AI游戏比赛\repo-upload-safety\tests\m0_smoke.py", line 103, in <module>
+    res.action_trace == res.pack["actions"],
+    ^^^^^^^^^^^^^^^^
+AttributeError: 'EpisodeResult' object has no attribute 'action_trace'
+RC=1

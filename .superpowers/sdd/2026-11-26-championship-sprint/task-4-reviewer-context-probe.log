@@ -1,0 +1,1 @@
+{"builder_calls": 1, "counts": {"accepted": 0, "rejected": 1, "submitted": 1}, "full_source_valid": true, "reason": "source_not_in_context", "same_context_object": true, "source_text_in_prompt": true, "status": "PASS", "tile_visible": false}

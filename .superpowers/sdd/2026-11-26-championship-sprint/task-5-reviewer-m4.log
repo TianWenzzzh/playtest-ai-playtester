@@ -1,0 +1,28 @@
+
+== 1. 成功认证必须写出自洽的 latest.json ==
+  PASS  green RC=0  [0]
+  PASS  报告绑定当前源码摘要  [9131b89265262be3]
+  PASS  步骤记录真实 RC  [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]
+  PASS  日志哈希与文件一致  [cd2b31e3036e7847]
+  PASS  fast 认证覆盖 evidence 与修复评测测试  [['tests/m0_smoke.py', 'tests/m1_fallback.py', 'tests/m2_fix.py', 'tests/m3_mirror_semantics.py', 'tests/m4_certify.py', 'tests/m5_corpus.py', 'tests/m6_benchmark_note.py', 'tests/m7_outward_wording.py', 'tests/m8_llm_client.py', 'tests/m9_hashing.py', 'tests/m10_analyze.py', 'tests/m11_evidence.py', 'tests/m12_fix_benchmark.py', 'tools/corpus.py']]
+
+== 2. 证据目录不许污染源码摘要 ==
+  PASS  新增 evidence/runs 后源码摘要不变  [9131b89265262be3]
+
+== 3. 任一命令失败必须覆盖旧绿牌 ==
+  PASS  failed RC=1  [1]
+  PASS  失败步骤保留 RC=9  [{'name': 'tests/m0_smoke.py', 'command': ['D:\\AI游戏比赛\\.venv\\Scripts\\python.exe', 'C:\\Users\\天问\\AppData\\Local\\Temp\\tmp0nsn23yx\\tests\\m0_smoke.py'], 'started_at': '2026-11-25T21:28:01.230000+00:00', 'duration_ms': 0, 'rc': 9, 'log': 'evidence/runs/20261125-212801-fast/01-tests_m0_smoke.py.log', 'log_sha256': '38b5ba0d99f4c0e22f1bd259b1e9b4639030ab6cbb7d6fb12a3875191e720bd7'}]
+
+== 4. release 没有验收脚本必须拒绝发绿牌 ==
+  PASS  release precondition RC=2  [2]
+  PASS  红牌点名三条缺失验收  [release 档缺少发布验收脚本: tests/release_ui.py, tests/release_public.py, tests/release_quickstart.py]
+
+== 5. 认证期间源码变化必须作废 ==
+  PASS  运行中源码改动 RC=1  [1]
+  PASS  错误明确归因为源码漂移  [source changed during certification]
+
+== 6. *.egg-info 构建元数据不许污染源码摘要 ==
+  PASS  新增 egg-info 目录后源码摘要不变  [9131b89265262be3]
+
+==============================================
+13/13 PASS

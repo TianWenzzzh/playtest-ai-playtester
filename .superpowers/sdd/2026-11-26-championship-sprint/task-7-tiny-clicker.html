@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>tiny clicker</title></head>
+<body>
+  <h1>Tiny Clicker</h1>
+  <button id="count">Click me</button>
+  <output id="value">0</output>
+  <script>
+    let count = 0;
+    document.getElementById("count").addEventListener("click", () => {
+      count += 1;
+      document.getElementById("value").textContent = String(count);
+    });
+  </script>
+</body>
+</html>
