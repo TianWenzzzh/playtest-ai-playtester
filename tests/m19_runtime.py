@@ -459,15 +459,30 @@ def test_ui_analysis_resumes_from_checkpoint_without_replaying() -> None:
                 policy_trace={}, render_note="",
             )
 
+        # 密封 LLM：本测试验的是 checkpoint/resume 确定性，不是模型输出质量。
+        # 共享端点瞬时失败会让首跑降级、resume 成功 ⇒ 两份报告不等而假红，故注入固定 stub。
+        class _FakeLLM:
+            class cfg:
+                @staticmethod
+                def available(): return True
+                @staticmethod
+                def reason_unavailable(): return ""
+            class stat:
+                last_error = ""
+            def complete(self, messages, **kwargs):
+                return '{"summary": "确定性总结（测试 stub）", "suggestions": []}'
+
         store = RuntimeStore(root / "runtime.sqlite3")
         runtime = AgentRuntime(store, ToolRegistry(), capabilities=("browser", "llm"))
 
         original_episode = ui.run_episode
         original_pw = ui._pw
         original_games = ui.GAMES_DIR
+        original_client = ui._client
         ui.run_episode = fake_run_episode
         ui._pw = lambda fn, *args, **kwargs: fn(*args, **kwargs)
         ui.GAMES_DIR = games
+        ui._client = _FakeLLM()
         try:
             outcome = ui.do_analyze_outcome("fixture", runtime=runtime)
             assert "AI" in outcome.report or outcome.report
@@ -481,6 +496,7 @@ def test_ui_analysis_resumes_from_checkpoint_without_replaying() -> None:
             ui.run_episode = original_episode
             ui._pw = original_pw
             ui.GAMES_DIR = original_games
+            ui._client = original_client
 
         assert len(calls) == 1, calls
         assert resumed.report == outcome.report

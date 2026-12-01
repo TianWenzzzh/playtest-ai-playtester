@@ -482,7 +482,7 @@ def test_do_fix_requires_valid_approval_and_never_regenerates(root: Path) -> Non
     approved = transition_approval(pending, "approve")
     captured: list[dict] = []
 
-    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None):
+    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None, progress=None):
         assert expected_source_digest == context["source_digest"]
         patch_obj = proposer.propose(pack_arg, {})
         captured.append(patch_obj)
@@ -580,7 +580,7 @@ def test_do_fix_inconclusive_title_is_not_red(root: Path) -> None:
     }
     approved = transition_approval(issue_approval(**context), "approve")
 
-    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None):
+    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None, progress=None):
         patch_obj = proposer.propose(pack_arg, {})
         return FixResult(
             False, patch_obj["proposer"], patch_obj, pack_arg["defect"], None,
@@ -618,7 +618,7 @@ def test_do_fix_regression_break_is_not_reported_as_still_red(root: Path) -> Non
     }
     approved = transition_approval(issue_approval(**context), "approve")
 
-    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None):
+    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None, progress=None):
         patch_obj = proposer.propose(pack_arg, {})
         return FixResult(
             False, patch_obj["proposer"], patch_obj, pack_arg["defect"], None,
@@ -881,7 +881,7 @@ def test_apply_fix_keeps_first_failure_and_shows_second_regression(root: Path) -
         _md, pending, _approve_update, _reject_update = ui.propose_fix(
             "fixture", str(pack_path), "second-old", "second-new")
 
-    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None):
+    def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None, progress=None):
         patch_obj = proposer.propose(pack_arg, {})
         return FixResult(
             True, patch_obj["proposer"], patch_obj, pack_arg["defect"], None,

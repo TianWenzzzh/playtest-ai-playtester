@@ -71,6 +71,9 @@ EXPECTED_FINDERS: dict[tuple[str, str], set[str]] = {
 
 POLICY_NAMES = ("random", "curiosity", "semantic", "clue", "llm", "llm_memory")
 
+# 基准套件总局数（UI「基准局」tile 与本表同源，不得另写假数）。
+BENCHMARK_EPISODES = len(SUITE) * len(POLICY_NAMES) * len(SEEDS)
+
 
 def url_for(game: str, query: str) -> str:
     return (ROOT / "games" / game / "index.html").resolve().as_uri() + query
@@ -223,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if errs:
         problems.append(f"{len(errs)} 局运行出错，首例：{errs[0]['error']}")
+    if len(rows) != BENCHMARK_EPISODES:
+        problems.append(f"基准局数 {len(rows)} 与声明常量 {BENCHMARK_EPISODES} 不一致")
 
     print()
     if open_findings:
@@ -238,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
             print("  -", x)
         print(f"\n明细见 {out}")
         return 1
-    print(f"基准全部通过 · {len(rows)} 局 · 明细见 {out}")
+    print(f"基准全部通过 · {BENCHMARK_EPISODES} 局 · 明细见 {out}")
     return 0
 
 

@@ -277,7 +277,7 @@ def test_do_fix_records_the_outcome_into_memory() -> None:
         }
         approved = transition_approval(issue_approval(**context), "approve")
 
-        def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None):
+        def fake_fix(game_arg, pack_arg, proposer, workdir, expected_source_digest=None, progress=None):
             patch_obj = proposer.propose(pack_arg, {})
             return FixResult(True, patch_obj["proposer"], patch_obj, pack_arg["defect"], None,
                              {"seeds": 5, "defects": {}, "errors": 0}, ["缺陷判据不再开火"])

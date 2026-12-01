@@ -15,6 +15,7 @@ import inspect
 import json
 import pathlib
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -45,6 +46,7 @@ from .runtime import AgentRuntime, DigestDrift, NodeSpec, RuntimeStore, TaskGrap
 from .trace import PackValidationError, pack_id, save_pack, validate_pack
 from .upload import (ZIP_LIMIT, UploadError, WorkerCancelled, browser_failure_kind, entry_point,
                      fetch_public_html, run_upload_trial, stage_upload)
+from benchmark.run import BENCHMARK_EPISODES
 from tools.certify import source_digest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -677,9 +679,15 @@ def _do_fix(game: str, pack_path: str | None, approval: ApprovalToken | None) ->
             "new": approval.new,
             "proposer": approval.proposer,
         })
+        run_id = _run_id_for_pack(pack_path)
+
+        def reg_progress(ev: dict) -> None:
+            _emit_run_event(run_id, str(ev.get("type", "regression")), _event_message(ev), ev)
+
         try:
             res = _pw(fix, GAMES_DIR / game, pack, proposer, WORK / "fix",
-                      expected_source_digest=approval.source_digest)
+                      expected_source_digest=approval.source_digest,
+                      progress=reg_progress)
         except PatchRejected as exc:
             patch = {**approved_patch, **{
                 key: value for key, value in exc.patch.items()
@@ -856,6 +864,21 @@ def propose_fix(game: str, pack_path: str | None, old_text: str, new_text: str,
         proposer=proposer,
         risk=evaluate_risk(patch["old"], patch["new"]),
     )
+    run_id = _run_id_for_pack(pack_path)
+    _emit_run_event(run_id, "fix_started", _event_message({"type": "fix_started"}), {})
+    if run_id:
+        directory = WORK / "exports" / run_id
+        directory.mkdir(parents=True, exist_ok=True)
+        diff_lines = [f"--- a/{approval.path}", f"+++ b/{approval.path}"]
+        diff_lines += [f"-{l}" for l in approval.old.splitlines()]
+        diff_lines += [f"+{l}" for l in approval.new.splitlines()]
+        (directory / "patch.diff").write_text("\n".join(diff_lines) + "\n", encoding="utf-8")
+    _emit_run_event(run_id, "fix_proposed",
+                    _event_message({"type": "fix_proposed", "proposer": proposer,
+                                    "risk": approval.risk}),
+                    {"proposer": proposer, "risk": approval.risk, "path": approval.path,
+                     "adds": len(approval.new.splitlines()),
+                     "dels": len(approval.old.splitlines())})
     attempt = max(len(history), server_attempts) + 1
     origin_label = {"llm": "模型生成", "memory": "证据记忆", "manual": "人工提供"}.get(proposer, proposer)
     md = (
@@ -1001,6 +1024,9 @@ def apply_fix(game: str, pack_path: str | None, approval: ApprovalToken | None,
         "pack_sha256": approved.pack_sha256,
         "source_digest": approved.source_digest,
     })
+    _emit_run_event(_run_id_for_pack(pack_path), "fix_applied",
+                    _event_message({"type": "fix_applied", "ok": bool(data.get("ok"))}),
+                    {"ok": bool(data.get("ok"))})
     skipped = bool(data.get("skipped"))
     counts_as_attempt = skipped and bool(data.get("counts_as_attempt"))
     if skipped and not counts_as_attempt:
@@ -1056,6 +1082,8 @@ def reject_fix(approval: ApprovalToken | None, pack_path: str | None = None,
     except ValueError:
         return commit(("### 补丁令牌状态不允许拒绝", approval,
                         gr.update(interactive=False), gr.update(interactive=False)))
+    _emit_run_event(_run_id_for_pack(pack_path), "fix_rejected",
+                    _event_message({"type": "fix_rejected"}), {})
     return commit(("### 补丁已拒绝", rejected,
                     gr.update(interactive=False), gr.update(interactive=False)))
 
@@ -1099,8 +1127,8 @@ def _verdict_after_fix(fix_md: str, fix_json: str | dict, current_verdict: str) 
 _CSS = """
 :root{
   --pt-bg:#0b0e14; --pt-surface:#12161f; --pt-surface2:#171c28; --pt-border:#242c3d;
-  --pt-text:#e7eaf2; --pt-muted:#8f97ab; --pt-accent:#4f8cff; --pt-accent2:#8b7bff;
-  --pt-ok:#34d399; --pt-warn:#fbbf24; --pt-danger:#f87171; --pt-cyan:#22d3ee;
+  --pt-text:#e7eaf2; --pt-muted:#8f97ab; --pt-accent:#818cf8; --pt-accent2:#a78bfa;
+  --pt-ok:#4ade80; --pt-warn:#fbbf24; --pt-danger:#f87171; --pt-cyan:#818cf8;
   color-scheme:dark; accent-color:var(--pt-accent);
 }
 .gradio-container{max-width:1480px!important;margin:0 auto!important;padding:20px 26px 40px!important;
@@ -1329,19 +1357,20 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
 """
 
 _WORKBENCH_CSS = """
-:root{color-scheme:light!important;--pt-bg:#f6f5f3;--pt-surface:#ffffff;--pt-surface2:#fafaf9;
-  --pt-border:#e4e1dc;--pt-text:#1b1a18;--pt-muted:#6e6a63;--pt-accent:#8a6a2f;
-  --pt-ok:#4f7a5e;--pt-warn:#8a6a2f;--pt-danger:#9c5a3c;--pt-cyan:#8a6a2f;}
+:root{color-scheme:light!important;--pt-bg:#f7f7f8;--pt-surface:#ffffff;--pt-surface2:#f9fafb;
+  --pt-border:#e5e7eb;--pt-text:#18181b;--pt-muted:#6b7280;--pt-accent:#5b5bd6;
+  --pt-ok:#16a34a;--pt-warn:#d97706;--pt-danger:#dc2626;--pt-cyan:#5b5bd6;}
 :root[data-pt-theme="dark"]{color-scheme:dark!important;--pt-bg:#0f1115;--pt-surface:#15181d;
   --pt-surface2:#191d23;--pt-border:#23272e;--pt-text:#e6e8eb;--pt-muted:#8a9099;
-  --pt-accent:#c9a96a;--pt-ok:#7fa88b;--pt-warn:#c08a2e;--pt-danger:#c97b5a;--pt-cyan:#c9a96a;}
+  --pt-accent:#818cf8;--pt-ok:#4ade80;--pt-warn:#fbbf24;--pt-danger:#f87171;--pt-cyan:#818cf8;}
 .gradio-container{max-width:1440px!important;padding:12px!important;background:var(--pt-bg)!important;
   color:var(--pt-text)!important;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif!important;}
 .gradio-container::before{display:none!important;}
 footer{display:none!important;}
 .pt-topbar{display:flex;align-items:center;gap:10px;padding:8px 12px;margin-bottom:10px;
+  width:100%!important;box-sizing:border-box!important;
   background:var(--pt-surface);border:1px solid var(--pt-border);border-radius:8px;}
-.pt-mark{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;background:var(--pt-text);color:var(--pt-surface);}
+.pt-mark{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;background:var(--pt-accent);color:#fff;}
 .pt-name{font-size:14px;font-weight:650;color:var(--pt-text);}
 .pt-sub{font-size:var(--fs-caption);color:var(--pt-muted);border-left:1px solid var(--pt-border);padding-left:12px;}
 .pt-spacer{flex:1;}
@@ -1361,11 +1390,11 @@ footer{display:none!important;}
 .rail label span,.rail .label{color:var(--pt-muted)!important;font-size:var(--fs-caption)!important;font-weight:500!important;}
 .rail input,.rail select,.rail textarea,.rail .wrap-inner{background:var(--pt-surface2)!important;border:1px solid var(--pt-border)!important;
   color:var(--pt-text)!important;border-radius:6px!important;font-size:var(--fs-secondary)!important;box-shadow:none!important;}
-.rail input:focus,.rail select:focus,.rail textarea:focus{border-color:var(--pt-accent)!important;box-shadow:0 0 0 2px rgba(138,106,47,.18)!important;}
+.rail input:focus,.rail select:focus,.rail textarea:focus{border-color:var(--pt-accent)!important;box-shadow:0 0 0 2px rgba(91,91,214,.18)!important;}
 .step-btn{border-radius:6px!important;font-weight:600!important;font-size:var(--fs-control)!important;padding:8px 12px!important;
   border:1px solid var(--pt-border)!important;background:var(--pt-surface2)!important;color:var(--pt-text)!important;text-align:left!important;box-shadow:none!important;}
 .step-btn:hover{transform:none!important;border-color:var(--pt-accent)!important;box-shadow:none!important;}
-.step-1{background:var(--pt-text)!important;color:var(--pt-surface)!important;border-color:var(--pt-text)!important;}
+.step-1{background:var(--pt-accent)!important;color:#fff!important;border-color:var(--pt-accent)!important;}
 .step-2,.step-3{background:transparent!important;color:var(--pt-text)!important;border-color:var(--pt-border)!important;}
 .step-btn:disabled{opacity:.45!important;cursor:not-allowed!important;}
 .stage-col{gap:10px!important;}
@@ -1376,7 +1405,7 @@ footer{display:none!important;}
 .chat-core .bubble{background:var(--pt-surface2)!important;border-color:var(--pt-border)!important;color:var(--pt-text)!important;}
 #chat-input textarea{background:var(--pt-surface2)!important;border:1px solid var(--pt-border)!important;color:var(--pt-text)!important;
   border-radius:8px!important;font-size:var(--fs-chat)!important;}
-.chat-send{background:var(--pt-text)!important;color:var(--pt-surface)!important;border-radius:6px!important;font-weight:600!important;}
+.chat-send{background:var(--pt-accent)!important;color:#fff!important;border-radius:6px!important;font-weight:600!important;}
 .stage{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:8px!important;padding:10px!important;box-shadow:none!important;}
 .stage iframe{border:1px solid var(--pt-border)!important;border-radius:6px!important;background:var(--pt-surface2)!important;}
 .panel{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:8px!important;padding:12px 14px!important;box-shadow:none!important;}
@@ -1402,7 +1431,7 @@ footer{display:none!important;}
 .pt-empty-title{font-size:var(--fs-title)!important;color:var(--pt-text)!important;text-align:left!important;}
 .pt-empty-lead{color:var(--pt-muted)!important;font-size:var(--fs-secondary)!important;text-align:left!important;max-width:none!important;}
 .pt-empty-mascot{display:none!important;}
-.pt-steps,.pt-step,.pt-step-arrow,.pt-empty-hint{display:none!important;}
+.pt-step,.pt-step-arrow,.pt-empty-hint{display:none!important;}
 .preset-btn{border-radius:6px!important;font-size:var(--fs-secondary)!important;font-weight:500!important;text-align:left!important;
   padding:6px 8px!important;border:1px solid var(--pt-border)!important;background:var(--pt-surface2)!important;color:var(--pt-text)!important;}
 .preset-btn:hover{border-color:var(--pt-accent)!important;background:var(--pt-surface)!important;transform:none!important;}
@@ -1436,6 +1465,7 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
   html,body,.gradio-container{background:#fff!important;color:#111!important;}
   .pt-topbar,.rail,.console-tabs,.step-btn,.preset-btn,.pt-empty,textarea,.code-json,#chat-input,.chat-send,
   .pt-inspector-tabs,.pt-topactions,.pt-nav,.pt-sessions,.pt-new,
+  .pt-composer,.pt-approval,.pt-progress,.pt-steps,.pt-artlist,.pt-frame,.pt-envwrap,.pt-settings,
   iframe,.file-preview,.upload-container{display:none!important;}
   .panel,.stage,.evidence{background:#fff!important;color:#111!important;border-color:#bbb!important;box-shadow:none!important;}
   .panel .prose,.panel p,.panel li,.prose td,.prose code{color:#111!important;}
@@ -1443,11 +1473,13 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
   .panel code,.prose code{background:#f2f2f2!important;color:#000!important;}
   .prose th{background:#eee!important;color:#333!important;}
 }
-.pt-topactions{position:static!important;float:right!important;margin:-45px 16px 0 0!important;
-  display:flex!important;flex-direction:row!important;align-items:center;gap:8px;z-index:5;width:auto!important;}
+.pt-topactions{position:absolute!important;float:none!important;margin:0!important;
+  top:16px!important;right:20px!important;width:max-content!important;
+  align-self:flex-end!important;
+  display:flex!important;flex-direction:row!important;align-items:center;gap:8px;z-index:5;}
 .pt-topactions > *{width:auto!important;flex:0 0 auto!important;}
 .pt-topactions .block{width:auto!important;margin:0!important;}
-.pt-topbtn button{padding:6px 14px!important;font-size:12px!important;border-radius:7px!important;width:auto!important;min-width:70px!important;}
+button.pt-topbtn{padding:7px 16px!important;font-size:13px!important;border-radius:8px!important;width:auto!important;min-width:0!important;flex:0 0 auto!important;height:34px!important;line-height:1!important;}
 .pt-topbar{padding-right:210px!important;}
 .pt-sidebar{background:var(--pt-surface2)!important;border-right:1px solid var(--pt-border)!important;}
 .pt-new{width:100%!important;margin-bottom:8px!important;}
@@ -1457,6 +1489,11 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
   border:0!important;color:var(--pt-muted)!important;font-size:12.5px!important;padding:6px 8px!important;border-radius:6px!important;
   box-shadow:none!important;}
 .pt-navbtn button:hover{background:var(--pt-surface)!important;color:var(--pt-text)!important;}
+/* 目标观感：当前视图（工作台）导航选中浅靛蓝底+靛蓝字；最近会话首卡浅靛蓝高亮。 */
+.pt-navrow:nth-child(1) .pt-navbtn button{background:color-mix(in srgb, var(--pt-accent) 10%, var(--pt-surface))!important;
+  color:var(--pt-accent)!important;font-weight:600!important;}
+.pt-sessions .pt-session:first-child{border-color:color-mix(in srgb, var(--pt-accent) 35%, var(--pt-border))!important;
+  background:color-mix(in srgb, var(--pt-accent) 6%, var(--pt-surface))!important;}
 .pt-sessions{display:flex;flex-direction:column;gap:6px;margin-bottom:10px;}
 .pt-session{display:flex;gap:8px;align-items:flex-start;padding:6px 8px;border-radius:7px;
   background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;}
@@ -1519,6 +1556,211 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
 .pt-inspector .file-preview{border:1px solid var(--pt-border)!important;border-radius:8px!important;
   background:var(--pt-surface)!important;margin-bottom:6px!important;}
 .pt-inspector .panel:has(.pt-approval-pending){border-color:var(--pt-amber,#9a5b00)!important;}
+/* ── 原型齐套：模型 pill / 沙箱 footer / composer / 审批卡 / 进度 / 步骤 / 产物 / 失败帧 ── */
+.pt-modelpill{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border:1px solid var(--pt-border);
+  border-radius:7px;background:var(--pt-surface);color:var(--pt-text);font-size:var(--fs-caption);
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;}
+@media screen{.pt-sidebar{display:flex!important;flex-direction:column!important;}}
+.pt-envwrap{margin-top:auto!important;padding:10px 14px 4px!important;border-top:1px solid var(--pt-border);}
+.pt-env{display:flex;align-items:flex-start;gap:8px;color:var(--pt-text);font-size:var(--fs-secondary);}
+.pt-env small{display:block;color:var(--pt-muted);font-size:var(--fs-caption);}
+.pt-env .pt-dot{margin-top:4px;}
+.pt-settings{width:100%!important;margin:0 14px 12px!important;width:calc(100% - 28px)!important;}
+.pt-advanced{border:0!important;border-top:1px solid var(--pt-border)!important;border-radius:0!important;background:transparent!important;}
+.pt-advanced .label-wrap,.pt-advanced .accordion-label{color:var(--pt-muted)!important;font-size:var(--fs-caption)!important;}
+/* 首屏左栏干净：侧栏限视口高内滚，沙箱脚注+设置沉底；高级组绝对定位到折叠线以下（仍内滚可达）。 */
+@media (min-width:1024px){
+  .pt-sidebar{position:relative!important;height:calc(100vh - 128px)!important;overflow-y:auto!important;}
+  .pt-advanced{position:absolute!important;top:100%!important;left:0!important;right:0!important;}
+}
+.pt-dot.running{background:var(--pt-accent)!important;box-shadow:0 0 0 3px rgba(91,91,214,.15);}
+.pt-dot.review{background:var(--pt-warn)!important;}
+.pt-dot.done{background:var(--pt-ok)!important;}
+.pt-dot.failed{background:var(--pt-danger)!important;}
+.pt-dot.idle{background:var(--pt-muted)!important;}
+/* composer 卡 */
+.pt-composer{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
+  border-radius:12px!important;padding:8px 10px!important;gap:6px!important;box-shadow:0 2px 8px rgba(20,22,30,.06)!important;}
+.pt-composer:focus-within{border-color:var(--pt-accent)!important;}
+.pt-composer #chat-input textarea{border:0!important;background:transparent!important;box-shadow:none!important;
+  font-size:var(--fs-chat)!important;padding:4px 4px 0!important;min-height:44px!important;}
+.pt-composer-bar{align-items:center!important;gap:8px!important;flex-wrap:nowrap!important;}
+.pt-composer-chips{flex:0 1 auto!important;min-width:0!important;display:flex!important;gap:4px!important;
+  overflow-x:auto!important;flex-wrap:nowrap!important;scrollbar-width:none;}
+.pt-composer-chips::-webkit-scrollbar{display:none;}
+.pt-composer-chips > .pt-chip{flex:0 0 auto!important;width:auto!important;min-width:0!important;}
+.pt-chip{flex:0 0 auto!important;}
+.pt-chip button{border:1px solid transparent!important;background:transparent!important;color:var(--pt-muted)!important;
+  font-size:var(--fs-caption)!important;font-weight:500!important;padding:4px 8px!important;border-radius:6px!important;
+  min-width:0!important;width:auto!important;box-shadow:none!important;white-space:nowrap!important;}
+.pt-chip button:hover{border-color:var(--pt-border)!important;background:var(--pt-surface2)!important;color:var(--pt-text)!important;}
+.pt-modelabel{color:var(--pt-muted);font-size:var(--fs-caption);white-space:nowrap;flex:0 0 auto;margin-left:auto!important;}
+.pt-composer .chat-send{flex:0 0 auto!important;margin-left:0!important;}
+.pt-composer .chat-send button{min-width:64px!important;padding:6px 14px!important;border-radius:7px!important;
+  background:var(--pt-accent)!important;color:#fff!important;border-color:var(--pt-accent)!important;}
+/* 审批卡（对话流） */
+.pt-approval{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
+  border-radius:10px!important;padding:12px 14px!important;gap:8px!important;box-shadow:0 2px 8px rgba(20,22,30,.06)!important;}
+.pt-approval-summary,.pt-approval-summary p{font-size:var(--fs-secondary)!important;color:var(--pt-text)!important;}
+.pt-approval-actions{justify-content:flex-end!important;gap:7px!important;flex-wrap:wrap!important;}
+.pt-approval-actions .step-btn{padding:6px 12px!important;font-size:var(--fs-control)!important;}
+.pt-approval-actions button.primary{background:var(--pt-accent)!important;color:#fff!important;border-color:var(--pt-accent)!important;}
+.pt-approval-view button{border:1px solid var(--pt-border)!important;background:var(--pt-surface)!important;
+  color:var(--pt-text)!important;padding:6px 12px!important;border-radius:6px!important;font-size:var(--fs-control)!important;}
+/* 进度头 */
+.pt-progress{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
+  border-radius:8px!important;padding:10px 12px!important;margin-bottom:8px!important;}
+.pt-progress-head{display:flex;align-items:center;gap:8px;font-size:var(--fs-secondary);}
+.pt-progress-head strong{color:var(--pt-text);font-weight:650;}
+.pt-progress-head span:last-child{margin-left:auto;color:var(--pt-muted);font-size:var(--fs-caption);}
+.pt-progress-bar{height:5px;margin-top:9px;border-radius:5px;background:var(--pt-surface2);overflow:hidden;}
+.pt-progress-bar span{display:block;height:100%;border-radius:inherit;background:var(--pt-accent);transition:width .3s;}
+/* 步骤清单（纵排，覆盖旧 empty-state 网格） */
+.pt-steps{display:flex!important;flex-direction:column!important;gap:0!important;grid-template-columns:none!important;
+  list-style:none;margin:0!important;padding:0!important;}
+.pt-steps li{position:relative;display:flex;gap:10px;min-height:44px;padding:2px 0;}
+.pt-steps li:not(:last-child)::before{content:"";position:absolute;top:24px;bottom:-2px;left:10px;width:1px;background:var(--pt-border);}
+.pt-step-icon{width:21px;height:21px;flex:0 0 auto;display:grid;place-items:center;border:1px solid var(--pt-border);
+  border-radius:50%;background:var(--pt-surface);color:var(--pt-muted);}
+.pt-steps li.done .pt-step-icon{border-color:var(--pt-ok);background:var(--pt-surface2);color:var(--pt-ok);}
+.pt-steps li.running .pt-step-icon{border-color:var(--pt-accent);color:var(--pt-accent);}
+.pt-steps li strong{display:block;font-size:var(--fs-secondary);font-weight:620;color:var(--pt-text);}
+.pt-steps li small{display:block;color:var(--pt-muted);font-size:var(--fs-caption);}
+.pt-ic{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;}
+.pt-spin{animation:pt-rot 1.4s linear infinite;}
+@keyframes pt-rot{to{transform:rotate(360deg)}}
+/* 产物行 + 失败帧 */
+.pt-artlist{display:flex;flex-direction:column;gap:5px;margin-bottom:8px;}
+.pt-artrow{display:flex;align-items:center;gap:9px;padding:7px 9px;border:1px solid var(--pt-border);
+  border-radius:8px;background:var(--pt-surface);min-width:0;}
+.pt-articon{width:30px;height:34px;flex:0 0 auto;display:grid;place-items:center;border:1px solid var(--pt-border);
+  border-radius:6px;background:var(--pt-surface2);color:var(--pt-accent);}
+.pt-artmeta{min-width:0;flex:1;}
+.pt-artmeta strong{display:block;font-size:var(--fs-secondary);font-weight:650;color:var(--pt-text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.pt-artmeta small{display:block;color:var(--pt-muted);font-size:var(--fs-caption);}
+.pt-artrow a{flex:0 0 auto;color:var(--pt-accent);font-size:var(--fs-caption);text-decoration:none;}
+.pt-artrow a:hover{text-decoration:underline;}
+.pt-frame{border:1px solid var(--pt-border);border-radius:9px;background:var(--pt-surface);overflow:hidden;margin-top:8px;}
+.pt-frame-bar{padding:7px 10px;border-bottom:1px solid var(--pt-border);color:var(--pt-text);font-size:var(--fs-caption);}
+.pt-frame img{display:block;width:100%;height:auto;background:var(--pt-surface2);}
+.pt-frame-meta{display:flex;justify-content:space-between;gap:8px;padding:7px 10px;color:var(--pt-muted);
+  font-size:var(--fs-caption);font-family:ui-monospace,'Cascadia Code',Consolas,monospace;}
+/* 补丁差异视图 */
+.pt-diffview .diff-view{margin:8px 0 0;padding:8px 0;overflow-x:auto;background:var(--pt-surface2);
+  border:1px solid var(--pt-border);border-radius:7px;font-size:var(--fs-code);line-height:1.7;}
+.diff-line{display:block;padding:0 10px;white-space:pre;}
+.diff-line.add{color:var(--pt-ok);background:rgba(22,163,74,.10);}
+.diff-line.del{color:var(--pt-danger);background:rgba(220,38,38,.10);}
+.diff-line.meta{color:var(--pt-accent);}
+@media (max-width:640px){
+  .pt-composer-bar{flex-wrap:wrap!important;}
+  .pt-composer-chips{order:2;width:100%!important;}
+  .pt-modelabel{order:1;}
+  .pt-composer .chat-send{order:1;margin-left:auto!important;}
+  .pt-approval-actions .step-btn,.pt-approval-view{flex:1!important;}
+  .pt-modelpill{max-width:120px;}
+}
+@media (prefers-reduced-motion: reduce){.pt-spin{animation:none!important;}}
+/* ── 聊天高层工具卡 / 会话头 / 用户气泡（观感基准：preview-agent-workbench-v2）── */
+.chat-core .message-row.user-row{justify-content:flex-end!important;}
+.chat-core .message-row.user-row .message{background:var(--pt-surface2)!important;
+  border:1px solid var(--pt-border)!important;border-radius:12px 12px 3px 12px!important;
+  max-width:78%!important;box-shadow:none!important;}
+.pt-session-intro{padding:2px 0 12px;border-bottom:1px solid var(--pt-border);margin-bottom:10px;}
+.pt-eyebrow{font:700 11px ui-monospace,'Cascadia Code',Consolas,monospace;letter-spacing:.12em;
+  color:var(--pt-accent);margin-bottom:6px;}
+.chat-core .panel .prose .pt-session-intro h2{font-size:19px!important;font-weight:720;
+  color:var(--pt-text)!important;border:none!important;padding:0!important;margin:0 0 6px 0!important;}
+.chat-core .panel .prose .pt-session-intro p{color:var(--pt-muted)!important;
+  font-size:var(--fs-secondary)!important;margin:0!important;}
+.pt-intro-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;}
+.pt-intro-chips .pt-chip{font-size:var(--fs-caption)!important;padding:3px 8px!important;
+  border:1px solid var(--pt-border)!important;border-radius:6px!important;
+  background:var(--pt-surface2)!important;color:var(--pt-muted)!important;}
+.pt-msg-head{display:flex;align-items:center;gap:8px;margin:2px 0 8px;}
+.pt-avatar{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;
+  background:var(--pt-accent);color:#fff;font-weight:750;font-size:13px;}
+.pt-msg-head strong{font-size:12px;color:var(--pt-text);}
+.pt-msg-head time{color:var(--pt-muted);font-size:var(--fs-caption);}
+.pt-toolcard{display:flex;flex-direction:column;gap:7px;margin:10px 0;}
+.pt-tool{border:1px solid var(--pt-border);border-radius:9px;background:var(--pt-surface);overflow:hidden;}
+.pt-tool[open]{border-color:var(--pt-muted);}
+.pt-tool summary{min-height:46px;display:flex;align-items:center;gap:10px;padding:7px 10px;
+  list-style:none;cursor:pointer;}
+.pt-tool summary::-webkit-details-marker{display:none;}
+.pt-tool summary:hover{background:var(--pt-surface2);}
+.pt-tool-ic{width:28px;height:28px;flex:0 0 auto;display:grid;place-items:center;border-radius:7px;
+  background:var(--pt-surface2);border:1px solid var(--pt-border);color:var(--pt-accent);font-size:14px;}
+.pt-tool-label{min-width:0;flex:1;}
+.pt-tool-label strong{display:block;font-size:12.5px;font-weight:640;color:var(--pt-text);}
+.pt-tool-label small{display:block;color:var(--pt-muted);font-size:var(--fs-caption);}
+.pt-tool-state{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:11px;
+  white-space:nowrap;color:var(--pt-ok);}
+.pt-tool-state.running{color:var(--pt-accent);}
+.pt-tool-state.pending{color:var(--pt-muted);}
+.pt-tool-state.review{color:var(--pt-warn);}
+.pt-tool-state.rejected{color:var(--pt-danger);}
+.pt-duration{min-width:40px;text-align:right;color:var(--pt-muted);font-size:11px;
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace;}
+.pt-tool-detail{padding:0 12px 11px 48px;color:var(--pt-muted);font-size:12px;}
+.chat-core .message-row.bot-row .message .pt-tool-detail code{display:block;margin-top:6px;
+  padding:8px 10px!important;border-radius:6px!important;background:var(--pt-surface2)!important;
+  border:1px solid var(--pt-border)!important;color:var(--pt-text)!important;
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace!important;font-size:12px!important;
+  overflow-wrap:anywhere!important;}
+.pt-fold{margin-top:6px;}
+.pt-fold summary{cursor:pointer;color:var(--pt-accent);font-size:11.5px;font-weight:600;}
+.pt-fold-body{margin-top:4px;max-height:220px;overflow-y:auto;border:1px solid var(--pt-border);
+  border-radius:6px;background:var(--pt-surface2);padding:6px 8px;}
+.pt-fold-row{font-family:ui-monospace,'Cascadia Code',Consolas,monospace;font-size:11.5px;
+  color:var(--pt-muted);padding:2px 0;}
+.pt-finding{margin:10px 0;padding:12px 13px;border-radius:9px;
+  border:1px solid color-mix(in srgb, var(--pt-warn) 35%, var(--pt-border));
+  background:color-mix(in srgb, var(--pt-warn) 12%, var(--pt-surface));}
+.pt-finding-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.pt-sev{display:inline-flex;align-items:center;justify-content:center;min-width:25px;height:20px;
+  padding:0 5px;border-radius:5px;background:color-mix(in srgb, var(--pt-warn) 22%, var(--pt-surface));
+  color:var(--pt-warn);font-size:11px;font-weight:750;}
+.pt-finding-head strong{font-size:12.5px;color:var(--pt-text);}
+.pt-evidence-badge{margin-left:auto;display:inline-flex;gap:4px;color:var(--pt-ok);
+  font-size:11px;white-space:nowrap;}
+.chat-core .panel .prose .pt-finding p{margin:7px 0 0;color:var(--pt-text)!important;font-size:12px!important;}
+.pt-code-ref{margin-top:9px;}
+.chat-core .message-row.bot-row .message .pt-code-ref code{padding:3px 6px!important;border-radius:5px!important;
+  background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
+  color:var(--pt-text)!important;font-size:11px!important;}
+/* 侧栏导航计数 / 小图标 / kbd 提示（不引外部资源） */
+.pt-navrow{align-items:center!important;gap:0!important;flex-wrap:nowrap!important;}
+.pt-navrow .pt-navbtn{flex:1 1 auto!important;min-width:0!important;}
+.pt-navcount-wrap{flex:0 0 auto!important;width:auto!important;padding:0 8px 0 0!important;}
+.pt-navcount{font:600 11px ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--pt-muted);}
+.pt-navcount.alert{background:color-mix(in srgb, var(--pt-warn) 18%, var(--pt-surface));
+  color:var(--pt-warn);border-radius:9px;padding:1px 6px;}
+.pt-navrow:nth-child(1) .pt-navbtn::before{content:"▣";margin-right:7px;opacity:.85;}
+.pt-navrow:nth-child(2) .pt-navbtn::before{content:"↺";margin-right:7px;opacity:.85;}
+.pt-navrow:nth-child(3) .pt-navbtn::before{content:"▥";margin-right:7px;opacity:.85;}
+.pt-navrow:nth-child(4) .pt-navbtn::before{content:"⌗";margin-right:7px;opacity:.85;}
+.pt-settings::before{content:"⚙";margin-right:7px;opacity:.85;}
+.pt-new{display:flex!important;align-items:center!important;}
+.pt-new::after{content:"⌘N";margin-left:auto;
+  font:600 11px ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--pt-muted);
+  border:1px solid var(--pt-border);border-radius:4px;padding:1px 5px;}
+#pt-search{position:relative;}
+#pt-search::after{content:"⌘K";position:absolute;right:8px;top:50%;transform:translateY(-50%);
+  font:600 11px ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--pt-muted);
+  border:1px solid var(--pt-border);border-radius:4px;padding:1px 5px;pointer-events:none;}
+#pt-search textarea{padding-right:44px!important;}
+/* 运行步骤节头 + 展开全部 */
+.pt-section-title{display:flex;align-items:center;gap:8px;margin:2px 0 8px;color:var(--pt-muted);
+  font-size:11px;font-weight:700;letter-spacing:.04em;}
+.pt-textbtn{margin-left:auto;color:var(--pt-accent);font-size:11px;font-weight:620;text-decoration:none;}
+.pt-textbtn:hover{text-decoration:underline;}
+@media (max-width:640px){
+  .pt-tool-detail{padding-left:12px;}
+  .pt-duration{display:none;}
+  .pt-evidence-badge{margin-left:0;}
+}
 """
 
 _MOBILE_HEAD = """<style>
@@ -1527,6 +1769,63 @@ _MOBILE_HEAD = """<style>
    匹配空的选择器（t123-reviewG P1-1 实证），窄屏放大将成死代码。
    桌面紧凑、窄屏放大正文与触达（参照 Qoder / DeepSeek 的阅读节奏）；
    任何可见文本不低于 11px，窄屏正文/聊天不低于 14px。 */
+/* 色板变量同理必须放 light-dom：Blocks(css=) 的 :root / :root[data-pt-theme] 被作用域
+   前缀后匹配不到 documentElement，浅/深色都会退化成 Gradio 默认浅色（实测深色失效）。
+   自定义属性可继承，故在此定义后 Blocks(css=) 内的 var(--pt-*) 全部生效。 */
+:root{--pt-bg:#f7f7f8;--pt-surface:#ffffff;--pt-surface2:#f9fafb;--pt-border:#e5e7eb;
+  --pt-text:#18181b;--pt-muted:#6b7280;--pt-accent:#5b5bd6;--pt-ok:#16a34a;--pt-warn:#d97706;
+  --pt-danger:#dc2626;--pt-cyan:#5b5bd6;color-scheme:light;}
+/* 浅色 primary 覆盖 Gradio Soft 默认深色 primary（修「导出」黑方块）；排除深色态以免压过深色令牌。 */
+:root:not([data-pt-theme="dark"]){--border-color-accent:#5b5bd6!important;--color-accent-soft:#eef2ff!important;
+  --button-primary-background-fill:#5b5bd6!important;--button-primary-text-color:#ffffff!important;}
+:root[data-pt-theme="dark"]{--pt-bg:#0f1115;--pt-surface:#15181d;--pt-surface2:#191d23;
+  --pt-border:#23272e;--pt-text:#e6e8eb;--pt-muted:#8a9099;--pt-accent:#818cf8;--pt-ok:#4ade80;
+  --pt-warn:#fbbf24;--pt-danger:#f87171;--pt-cyan:#818cf8;color-scheme:dark;}
+/* 深色下同步覆盖 Gradio Soft 主题令牌，否则原生按钮/输入框/表格仍按浅色主题渲染。 */
+:root[data-pt-theme="dark"]{
+  --body-background-fill:#0f1115;--body-text-color:#e6e8eb;--body-text-color-subdued:#8a9099;
+  --block-background-fill:#15181d;--block-border-color:#23272e;--block-label-text-color:#8a9099;
+  --block-title-text-color:#e6e8eb;--block-label-background-fill:transparent;--block-label-border-color:transparent;
+  --border-color-primary:#23272e;--border-color-accent:#6366f1;
+  --button-primary-background-fill:#6366f1;--button-primary-text-color:#ffffff;
+  --button-secondary-background-fill:#191d23;--button-secondary-text-color:#e6e8eb;
+  --input-background-fill:#191d23;--input-border-color:#23272e;--input-placeholder-color:#8a9099;
+  --background-fill-primary:#0f1115;--background-fill-secondary:#15181d;--color-accent-soft:#191d23;
+  --table-odd-background-fill:#15181d;--table-even-background-fill:#191d23;--table-border-color:#23272e;
+  --code-background-fill:#191d23;--chatbot-code-background-fill:#191d23;}
+html,body{background:var(--pt-bg);}
+/* 顶栏动作必须放 light-dom：Blocks(css=) 的 shadow 作用域管不到外壳 gr.Row。 */
+.gradio-container{position:relative;}
+.pt-topactions{display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;
+  align-items:center!important;gap:8px!important;width:max-content!important;
+  position:absolute!important;top:16px!important;right:20px!important;margin:0!important;z-index:6;}
+.pt-topactions > *{width:auto!important;flex:0 0 auto!important;}
+.pt-topactions .block{width:auto!important;margin:0!important;}
+@media (max-width:1023px){
+  .pt-topactions{position:static!important;width:100%!important;justify-content:flex-end!important;margin:0 0 8px 0!important;}
+}
+/* 顶栏干净化：Agent 徽标 + 月亮/太阳图标切换（select 隐形载体，图标随主题切换）。 */
+.pt-agentbadge{font-size:11px;font-weight:600;color:var(--pt-accent);
+  background:color-mix(in srgb, var(--pt-accent) 12%, var(--pt-surface));
+  border:1px solid color-mix(in srgb, var(--pt-accent) 30%, var(--pt-border));
+  border-radius:5px;padding:1px 6px;white-space:nowrap;}
+.pt-crumb{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--pt-muted);white-space:nowrap;margin-left:4px;}
+.pt-crumb-sep{color:var(--pt-border);}
+.pt-crumb-game{font-weight:650;color:var(--pt-text);}
+.pt-crumb-status{display:none;align-items:center;gap:5px;font-size:11.5px;font-weight:600;color:var(--pt-accent);
+  background:color-mix(in srgb, var(--pt-accent) 12%, var(--pt-surface));border-radius:5px;padding:2px 8px;margin-left:4px;}
+.pt-crumb-status::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;}
+.pt-crumb-status.on{display:inline-flex;}
+@media (max-width:1023px){.pt-crumb{display:none;}}
+.pt-themebtn{position:relative;width:32px;height:32px;flex:0 0 auto;display:inline-grid;place-items:center;
+  border:1px solid var(--pt-border);border-radius:8px;background:var(--pt-surface);}
+.pt-themebtn select{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;
+  appearance:none;-webkit-appearance:none;border:0;background:transparent;color:transparent;font-size:0;cursor:pointer;}
+.pt-themebtn svg{width:16px;height:16px;pointer-events:none;color:var(--pt-text);}
+.pt-themebtn .pt-ic-sun{display:none;}
+:root[data-pt-theme="dark"] .pt-themebtn .pt-ic-moon{display:none;}
+:root[data-pt-theme="dark"] .pt-themebtn .pt-ic-sun{display:block;}
+:root[data-pt-theme="dark"] .pt-themebtn{border-color:transparent;background:transparent;}
 :root{--fs-chat:14px;--fs-body:13.5px;--fs-secondary:12.5px;--fs-caption:11.5px;
   --fs-title:16px;--fs-code:12.5px;--fs-control:13px;--fs-tab:12.5px;--fs-table:12px;--lh-body:1.6;}
 @media (max-width:1023px){:root{--fs-title:15.5px;}}
@@ -1539,6 +1838,31 @@ _MOBILE_HEAD = """<style>
 /* 打印：外壳与报告面板一起转浅色，隐藏装饰头和开发者交互区 */
 @media print{
   html,body{background:#fff!important;}
+  /* 打印面即使当前选深色，也强制回浅色主题令牌，保证纸面可读。 */
+  :root{--body-background-fill:#fff!important;--body-text-color:#111!important;
+    --block-background-fill:#fff!important;--block-border-color:#bbb!important;
+    --button-secondary-background-fill:#f5f5f5!important;--button-secondary-text-color:#111!important;
+    --input-background-fill:#f5f5f5!important;--background-fill-primary:#fff!important;
+    --background-fill-secondary:#fff!important;--table-odd-background-fill:#fff!important;
+    --table-even-background-fill:#f5f5f5!important;--table-border-color:#999!important;}
+  /* 深色选择器特异性高于 :root，打印态必须同名同特异性重置，否则纸面仍深色。 */
+  html:root[data-pt-theme="dark"]{
+    --pt-bg:#fff!important;--pt-surface:#fff!important;--pt-surface2:#f5f5f5!important;
+    --pt-border:#bbb!important;--pt-text:#111!important;--pt-muted:#444!important;
+    --pt-accent:#5b5bd6!important;--pt-ok:#16a34a!important;--pt-warn:#d97706!important;
+    --pt-danger:#dc2626!important;--pt-cyan:#5b5bd6!important;color-scheme:light!important;
+    --body-background-fill:#fff!important;--body-text-color:#111!important;
+    --body-text-color-subdued:#444!important;--block-background-fill:#fff!important;
+    --block-border-color:#bbb!important;--block-label-text-color:#444!important;
+    --block-title-text-color:#111!important;--border-color-primary:#bbb!important;
+    --border-color-accent:#5b5bd6!important;--button-primary-background-fill:#5b5bd6!important;
+    --button-primary-text-color:#fff!important;--button-secondary-background-fill:#f5f5f5!important;
+    --button-secondary-text-color:#111!important;--input-background-fill:#f5f5f5!important;
+    --input-border-color:#bbb!important;--input-placeholder-color:#666!important;
+    --background-fill-primary:#fff!important;--background-fill-secondary:#fff!important;
+    --color-accent-soft:#f5f5f5!important;--table-odd-background-fill:#fff!important;
+    --table-even-background-fill:#f5f5f5!important;--table-border-color:#999!important;
+    --code-background-fill:#f2f2f2!important;--chatbot-code-background-fill:#f2f2f2!important;}
   html body div.gradio-container{
     --pt-bg:#fff!important;--pt-surface:#fff!important;--pt-surface2:#f5f5f5!important;
     --pt-text:#111!important;--pt-muted:#444!important;--pt-border:#bbb!important;
@@ -1546,6 +1870,7 @@ _MOBILE_HEAD = """<style>
   .pt-header,.pt-hero,.status-banner,.pt-guide,.rail-title,.pt-badges,.pt-hero-chips,
   .accordion,[class*="accordion"],.console-tabs,.pt-inspector-tabs,.pt-topactions,.pt-topbtn,.pt-nav,.pt-sessions,.pt-new,.chatbot,
   .rail,.step-btn,.preset-btn,.pt-empty,
+  .pt-composer,.pt-approval,.pt-progress,.pt-steps,.pt-artlist,.pt-frame,.pt-envwrap,.pt-settings,
   .stage-col .block.panel.padded,.block.stage.hide-container,
   textarea,.code-json,iframe,.file-preview,.upload-container,#chat-input,.chat-send{display:none!important;}
   .panel,.stage,.evidence{background:#fff!important;background-color:#fff!important;color:#111!important;
@@ -1574,21 +1899,79 @@ _MOBILE_HEAD = """<style>
   };
   apply();
   scheme.addEventListener('change', () => { if (choice === 'system') apply(); });
-  document.addEventListener('DOMContentLoaded', () => {
+  // 顶栏 select 由 Gradio 客户端水合后才出现，DOMContentLoaded 时可能还不存在；
+  // 用事件委托监听 change，避免把监听器绑到水合前的旧节点上（实测深色失效根因）。
+  const syncSelect = () => {
     const select = document.getElementById('pt-appearance');
-    if (!select) return;
-    select.value = choice;
-    select.addEventListener('change', () => {
-      choice = select.value;
-      apply();
-      try { localStorage.setItem(key, choice); } catch (e) {}
-    });
+    if (select) select.value = choice;
+  };
+  document.addEventListener('DOMContentLoaded', syncSelect);
+  setTimeout(syncSelect, 500);
+  setTimeout(syncSelect, 1500);
+  // ⌘N/导航图标伪元素会计入可访问名，用 aria-label 保持按钮语义名为纯文本。
+  const fixNewLabel = () => {
+    const want = ['新建试玩', '工作台', '运行历史', '游戏库', '修复审查'];
+    for (const b of document.querySelectorAll('button')) {
+      const t = (b.innerText || '').trim();
+      if (want.includes(t) && b.getAttribute('aria-label') !== t) b.setAttribute('aria-label', t);
+    }
+  };
+  setTimeout(fixNewLabel, 500);
+  setTimeout(fixNewLabel, 1500);
+  new MutationObserver(fixNewLabel).observe(document.body, {childList: true, subtree: true});
+  // 顶栏面包屑：从聊天头 h2「{game} 试玩会话」取游戏名，从右栏进度文案派生运行状态。
+  const syncCrumb = () => {
+    const g = document.getElementById('pt-crumb-game');
+    const s = document.getElementById('pt-crumb-status');
+    if (!g || !s) return;
+    let game = '';
+    for (const h of document.querySelectorAll('h2')) {
+      const t = (h.textContent || '').trim();
+      if (t.endsWith('试玩会话')) { game = t.slice(0, -4).trim(); break; }
+    }
+    if (game && g.textContent !== game) g.textContent = game;
+    const prog = document.querySelector('.pt-progress-wrap');
+    const pt = prog ? (prog.textContent || '') : '';
+    let label = '', on = false;
+    if (/正在|运行中|执行中|执行回归/.test(pt)) { label = '运行中'; on = true; }
+    else if (/已生成|已完成|报告已/.test(pt)) { label = '已完成'; on = true; }
+    s.textContent = label;
+    s.classList.toggle('on', on && !!game);
+  };
+  setTimeout(syncCrumb, 600);
+  let crumbT = null;
+  new MutationObserver(() => { clearTimeout(crumbT); crumbT = setTimeout(syncCrumb, 120); })
+    .observe(document.body, {childList: true, subtree: true, characterData: true});
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!t || t.id !== 'pt-appearance') return;
+    choice = t.value;
+    apply();
+    try { localStorage.setItem(key, choice); } catch (err) {}
   });
+  // 顶栏外观已改为月亮/太阳图标切换：select 仅作隐形载体（保留 #pt-appearance 供
+  // 键盘/自动化 select_option），mousedown 拦截原生下拉，点击直接在 light/dark 间切换。
+  const toggleTheme = () => {
+    choice = document.documentElement.dataset.ptTheme === 'dark' ? 'light' : 'dark';
+    apply();
+    try { localStorage.setItem(key, choice); } catch (err) {}
+    syncSelect();
+  };
+  document.addEventListener('mousedown', (e) => {
+    const t = e.target;
+    if (!t || t.id !== 'pt-appearance') return;
+    e.preventDefault();
+    toggleTheme();
+  }, true);
+  document.addEventListener('click', (e) => {
+    const t = e.target;
+    if (t && t.id === 'pt-appearance') e.preventDefault();
+  }, true);
   document.addEventListener('focusin', (e) => {
     const t = e.target;
     if (!t || t.tagName !== 'BUTTON') return;
     setTimeout(() => {
-      const accent = document.documentElement.dataset.ptTheme === 'dark' ? '#d4b06a' : '#8a6a2f';
+      const accent = document.documentElement.dataset.ptTheme === 'dark' ? '#818cf8' : '#5b5bd6';
       t.style.setProperty('outline', '2px solid ' + accent, 'important');
       t.style.setProperty('outline-offset', '2px', 'important');
     }, 30);
@@ -1600,16 +1983,19 @@ _HEADER = """
 <div class="pt-topbar">
   <div class="pt-mark"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 4l12 8-12 8V4z" fill="currentColor"/></svg></div>
   <div class="pt-name">PlayTest</div>
-  <div class="pt-sub">上传或选择你的游戏，AI 自己试玩并给出可复现的缺陷结论</div>
+  <span class="pt-agentbadge">Agent</span>
+  <div class="pt-crumb">工作台 <span class="pt-crumb-sep">/</span> <span id="pt-crumb-game" class="pt-crumb-game"></span><span id="pt-crumb-status" class="pt-crumb-status"></span></div>
   <div class="pt-spacer"></div>
-  <span class="pt-status">模型端点未配置 · 仅确定性检测</span>
-  <label class="pt-appearance">外观
+  <span class="pt-modelpill">__MODEL_PILL__</span>
+  <span class="pt-themebtn">
     <select id="pt-appearance" aria-label="外观">
       <option value="light">浅色</option>
       <option value="dark">深色</option>
       <option value="system">跟随系统</option>
     </select>
-  </label>
+    <svg class="pt-ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+    <svg class="pt-ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+  </span>
 </div>
 """
 
@@ -1663,15 +2049,15 @@ def _theme() -> gr.themes.Base:
     # 用内置 Soft() 作基底（其字体为安全的内置 Font 对象，避免自定义字符串 font
     # 触发 Gradio6 launch() is_custom_theme 比较崩溃，也不引外部 Google Fonts）。
     return gr.themes.Soft().set(
-        body_background_fill="#f6f5f3", body_text_color="#1b1a18",
-        block_background_fill="#ffffff", block_border_color="#e4e1dc", block_label_text_color="#6e6a63",
+        body_background_fill="#f7f7f8", body_text_color="#18181b",
+        block_background_fill="#ffffff", block_border_color="#e5e7eb", block_label_text_color="#6b7280",
         block_label_background_fill="transparent", block_label_border_color="transparent",
-        block_label_shadow="none", block_title_text_color="#1b1a18", border_color_primary="#e4e1dc", border_color_accent="#8a6a2f",
-        button_primary_background_fill="#1b1a18", button_primary_text_color="#ffffff",
-        button_secondary_background_fill="#fafaf9", button_secondary_text_color="#1b1a18",
-        input_background_fill="#fafaf9", input_border_color="#e4e1dc", input_placeholder_color="#9a958d",
-        background_fill_primary="#f6f5f3", background_fill_secondary="#ffffff",
-        color_accent_soft="#fafaf9", shadow_spread="0px",
+        block_label_shadow="none", block_title_text_color="#18181b", border_color_primary="#e5e7eb", border_color_accent="#5b5bd6",
+        button_primary_background_fill="#5b5bd6", button_primary_text_color="#ffffff",
+        button_secondary_background_fill="#f9fafb", button_secondary_text_color="#18181b",
+        input_background_fill="#f9fafb", input_border_color="#e5e7eb", input_placeholder_color="#9ca3af",
+        background_fill_primary="#f7f7f8", background_fill_secondary="#ffffff",
+        color_accent_soft="#eef2ff", shadow_spread="0px",
     )
 
 
@@ -1702,7 +2088,8 @@ def _trial_episode(gdir: pathlib.Path, index: pathlib.Path, *,
                 policy_options.update(client=_client, usage=usage, memory=policy == "llm_memory")
             ep = _pw(run_episode, uri, seed,
                      POLICIES[policy](**policy_options), max_steps=20,
-                     progress=progress, cancelled=cancelled)
+                     progress=progress, cancelled=cancelled,
+                     frame_dir=WORK / "frames")
     finally:
         _BROWSER_SLOT.release()
     if cancelled is not None and cancelled():
@@ -1993,6 +2380,43 @@ def _run_choices() -> list[tuple[str, str]]:
     ]
 
 
+def _diff_pair_count(records) -> int:
+    """同游戏相邻可对比运行对数：按时间排序后 game[i]==game[i-1] 的个数。
+
+    全组合 C(n,2) 会把不同游戏的运行也算成"可对比"，读数无意义；这里只数
+    时间轴上相邻且同游戏的运行对（真实可对比的分母）。"""
+    ordered = sorted(records, key=lambda r: r.started_at)
+    return sum(1 for i in range(1, len(ordered))
+               if ordered[i].game == ordered[i - 1].game)
+
+
+def _pending_review_count(records) -> int:
+    """等待补丁审批的运行数：fix_proposed 晚于最近一次 applied/rejected。"""
+    total = 0
+    for record in records:
+        pend = [e.seq for e in record.events if e.kind == "fix_proposed"]
+        resolved = [e.seq for e in record.events
+                    if e.kind in ("fix_applied", "fix_rejected")]
+        if pend and (not resolved or max(pend) > max(resolved)):
+            total += 1
+    return total
+
+
+def _record_events(run_id: str | None) -> list[dict]:
+    """运行记录事件 → 渲染用 dict（type + detail 展平 + 真实时间戳）。"""
+    record = _RUN_STORE.get(run_id) if run_id else None
+    if record is None:
+        return []
+    return [{"type": e.kind, **e.detail, "_at": e.at} for e in record.events]
+
+
+def _game_file_count(game: str) -> int:
+    try:
+        return sum(1 for p in (GAMES_DIR / game).rglob("*") if p.is_file())
+    except OSError:
+        return 0
+
+
 def _timeline_html(record) -> str:
     if record is None:
         return "<div class='panel'><p>暂无运行记录；发送一次分析后在这里查看。</p></div>"
@@ -2012,20 +2436,282 @@ def _timeline_html(record) -> str:
 
 
 def _metrics_html(record) -> str:
+    # 三 tile：基准局（套件常量同源）/ 缺陷（本局）/ 错误（本局）。
+    base = BENCHMARK_EPISODES
     if record is None:
-        return "<div class='pt-metrics'><div class='pt-metric'><b>—</b><span>步数</span></div>" \
-               "<div class='pt-metric'><b>—</b><span>状态</span></div>" \
-               "<div class='pt-metric'><b>—</b><span>缺陷</span></div></div>"
-    ep = next((e.detail for e in reversed(record.events) if e.kind == "episode_done"), {})
-    defects = sum(1 for e in record.events if e.kind == "defect")
-    errors = sum(1 for e in record.events if e.kind == "error")
+        defects = errors = "—"
+    else:
+        defects = sum(1 for e in record.events if e.kind == "defect")
+        errors = sum(1 for e in record.events if e.kind == "error")
     return (
         "<div class='pt-metrics'>"
-        f"<div class='pt-metric'><b>{int(ep.get('steps', 0))}</b><span>步数</span></div>"
-        f"<div class='pt-metric'><b>{int(ep.get('distinct_states', 0))}</b><span>状态</span></div>"
-        f"<div class='pt-metric'><b>{defects}</b><span>缺陷</span></div>"
-        f"<div class='pt-metric'><b>{errors}</b><span>错误</span></div></div>"
+        f"<div class='pt-metric'><b>{base}</b><span>基准局</span></div>"
+        f"<div class='pt-metric'><b>{defects}</b><span>缺陷（本局）</span></div>"
+        f"<div class='pt-metric'><b>{errors}</b><span>错误（本局）</span></div></div>"
     )
+
+
+def _model_pill() -> str:
+    if _client.cfg.available():
+        return html.escape(_client.cfg.model)
+    return "模型未配置"
+
+
+def _header_html() -> str:
+    return _HEADER.replace("__MODEL_PILL__", _model_pill())
+
+
+def _sandbox_html() -> str:
+    # 诚实：只有 Linux 才有 seccomp/网络隔离；Windows 回环预览不冒充沙箱。
+    line = ("Linux · seccomp · 网络隔离" if sys.platform == "linux"
+            else "Windows · 回环预览 · 无隔离")
+    return (f"<div class='pt-env'><span class='pt-dot done'></span>"
+            f"<div>本地沙箱<small>{html.escape(line)}</small></div></div>")
+
+
+def _regression_events(record):
+    return [e for e in record.events if e.kind == "regression"] if record else []
+
+
+def _progress_html(record) -> str:
+    if record is None:
+        status, right, pct, tone = "等待运行", "", 0, "idle"
+    else:
+        reg = _regression_events(record)
+        kinds = [e.kind for e in record.events]
+        steps = next((e.detail.get("step", 0) for e in reversed(record.events)
+                      if e.kind == "step"), 0)
+        if reg:
+            k = int(reg[-1].detail.get("done", 0))
+            n = int(reg[-1].detail.get("total", 0))
+            status = "正在执行回归" if k < n else "回归完成"
+            right = f"{k} / {n}"
+            pct = int(100 * k / n) if n else 0
+            tone = "running" if k < n else "done"
+        elif "report_done" in kinds:
+            status, right, pct, tone = "报告已生成", f"{steps} 步", 100, "done"
+        elif "critic_review" in kinds:
+            status, right, pct, tone = "Critic 复核", f"{steps} 步", 90, "running"
+        elif "llm_started" in kinds:
+            status, right, pct, tone = "AI 分析中", f"{steps} 步", 80, "running"
+        elif "read_sources" in kinds:
+            status, right, pct, tone = "读取源码", f"{steps} 步", 70, "running"
+        elif "defect" in kinds:
+            status, right, pct, tone = "发现缺陷", f"{steps} 步", 60, "review"
+        elif "step" in kinds:
+            status, right, pct, tone = "试玩中", f"{steps} 步", min(60, 15 + steps * 2), "running"
+        elif "browser_started" in kinds:
+            status, right, pct, tone = "浏览器已启动", "", 15, "running"
+        elif "waiting_browser" in kinds:
+            status, right, pct, tone = "等待浏览器", "", 5, "running"
+        else:
+            status, right, pct, tone = record.status, "", 0, "idle"
+    return (
+        "<div class='pt-progress'>"
+        f"<div class='pt-progress-head'><span class='pt-dot {tone}'></span>"
+        f"<strong>{html.escape(str(status))}</strong><span>{html.escape(str(right))}</span></div>"
+        f"<div class='pt-progress-bar'><span style='width:{pct}%'></span></div></div>"
+    )
+
+
+_STEP_ICON = {
+    "done": "<svg viewBox='0 0 24 24' class='pt-ic'><path d='m5 12 4 4L19 6'/></svg>",
+    "running": "<svg viewBox='0 0 24 24' class='pt-ic pt-spin'><path d='M12 3a9 9 0 1 1-9 9'/></svg>",
+    "pending": "",
+}
+
+
+def _steps_html(record) -> str:
+    ev = record.events if record else []
+    kinds = [e.kind for e in ev]
+
+    def has(*k):
+        return any(x in kinds for x in k)
+
+    reg = _regression_events(record)
+    critic = next((e.detail for e in reversed(ev) if e.kind == "critic_review"), {})
+    proposed = next((e.detail for e in reversed(ev) if e.kind == "fix_proposed"), {})
+    steps = next((e.detail.get("step", 0) for e in reversed(ev) if e.kind == "step"), 0)
+    epdone = next((e.detail for e in reversed(ev)
+                   if e.kind in ("episode_done", "trial_done")), {})
+    wall = int(epdone["wall_ms"]) / 1000 if epdone.get("wall_ms") else 0
+
+    s1 = "done" if has("browser_started", "trial_started", "stage") else (
+        "running" if has("waiting_browser") else "pending")
+    s2 = "done" if has("episode_done", "trial_done") else ("running" if has("step") else "pending")
+    s3 = "done" if has("critic_review") else ("running" if has("read_sources", "llm_started") else "pending")
+    s4 = "done" if has("fix_proposed", "fix_applied") else ("running" if has("fix_started") else "pending")
+    if reg:
+        k = int(reg[-1].detail.get("done", 0))
+        n = int(reg[-1].detail.get("total", 0))
+        s5 = "done" if n and k >= n else "running"
+        label5, sub5 = f"回归 seed {k}/{n}", ("正在执行" if s5 == "running" else "回归完成")
+    else:
+        s5, label5, sub5 = "pending", "回归 seed", "等待补丁批准"
+    s6 = "done" if has("report_done") else ("running" if has("critic_review") else "pending")
+
+    rows = [
+        (s1, "载入游戏", (f"{_game_file_count(record.game)} files" if record
+                          else "等待选择游戏")),
+        (s2, "复现失败路径", (f"{steps} steps · {wall:.1f}s" if wall else
+                              (f"{steps} 步" if steps else "等待试玩"))),
+        (s3, "核验证据", (f"采纳 {critic.get('accepted', 0)} · 丢弃 {critic.get('rejected', 0)}"
+                          if critic else "等待源码核验")),
+        (s4, "生成补丁", (f"{proposed.get('proposer', '')} · {proposed.get('risk', '')} · 1 file changed"
+                          if proposed else "等待修复请求")),
+        (s5, label5, sub5),
+        (s6, "生成最终报告", "已生成" if s6 == "done" else "等待分析完成"),
+    ]
+    items = "".join(
+        f"<li class='{state}'><span class='pt-step-icon'>{_STEP_ICON[state]}</span>"
+        f"<div><strong>{html.escape(title)}</strong><small>{html.escape(str(sub))}</small></div></li>"
+        for state, title, sub in rows
+    )
+    return f"<ol class='pt-steps'>{items}</ol>"
+
+
+def _session_status(record) -> tuple[str, str]:
+    reg = _regression_events(record)
+    if record.status == "running":
+        if reg and int(reg[-1].detail.get("done", 0)) < int(reg[-1].detail.get("total", 0)):
+            return "正在回归", "running"
+        return "正在分析", "running"
+    pend = [e.seq for e in record.events if e.kind == "fix_proposed"]
+    resolved = [e.seq for e in record.events if e.kind in ("fix_applied", "fix_rejected")]
+    if pend and (not resolved or max(pend) > max(resolved)):
+        return "等待补丁审批", "review"
+    return {"succeeded": ("已完成", "done"), "failed": ("失败", "failed"),
+            "cancelled": ("已取消", "done")}.get(record.status, (record.status, ""))
+
+
+def _session_when(record) -> str:
+    from datetime import datetime, timezone
+    stamp = record.finished_at or record.started_at
+    try:
+        dt = datetime.fromisoformat(stamp)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = datetime.now(timezone.utc) - dt
+        minutes = int(delta.total_seconds() // 60)
+        if minutes < 1:
+            return "刚刚"
+        if minutes < 60:
+            return f"{minutes} 分钟前"
+        if minutes < 60 * 24:
+            return f"{minutes // 60} 小时前"
+        return f"{dt.month} 月 {dt.day} 日"
+    except (ValueError, TypeError):
+        return record.started_at[11:19]
+
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        import struct
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    return 0, 0
+
+
+def _frame_html(record) -> str:
+    if record is None:
+        return ""
+    frame = next((e.detail.get("frame") for e in record.events
+                  if e.kind == "defect" and e.detail.get("frame")), None)
+    if not frame:
+        return ""
+    path = pathlib.Path(frame)
+    if not path.is_file():
+        return ""
+    data = path.read_bytes()
+    w, h = _png_size(data)
+    sha = hashlib.sha256(data).hexdigest()
+    return (
+        "<div class='pt-frame'>"
+        f"<div class='pt-frame-bar'><strong>{html.escape(record.game)} · 失败帧</strong></div>"
+        f"<img src='/gradio_api/file={html.escape(path.as_posix(), quote=True)}' alt='缺陷失败帧截图'>"
+        f"<div class='pt-frame-meta'><span>png · {w} × {h}</span>"
+        f"<span>hash {sha[:6]}…{sha[-4:]}</span></div></div>"
+    )
+
+
+def _artifact_paths(record) -> list[tuple[str, str, pathlib.Path]]:
+    if record is None:
+        return []
+    md, payload = write_export(record, WORK)
+    directory = md.parent
+    trace = directory / "trace.jsonl"
+    trace.write_text("".join(json.dumps(vars(e), ensure_ascii=False) + "\n"
+                             for e in record.events), encoding="utf-8")
+    rows = [("Markdown 报告", "运行报告 · Markdown", md),
+            ("JSON 报告", "运行报告 · JSON", payload)]
+    if record.pack_path and pathlib.Path(record.pack_path).is_file():
+        rows.append(("复现包", "可回放证据 · JSON", pathlib.Path(record.pack_path)))
+    patch = directory / "patch.diff"
+    if patch.is_file():
+        rows.append(("补丁文件", "审批补丁 · diff", patch))
+    rows.append(("trace.jsonl", "运行轨迹 · JSONL", trace))
+    return rows
+
+
+def _artifacts_html(record) -> str:
+    rows = _artifact_paths(record)
+    if not rows:
+        return "<div class='panel'><p>暂无产物；发送一次分析后在这里下载。</p></div>"
+    items = []
+    for name, subtitle, path in rows:
+        size = path.stat().st_size
+        href = f"/gradio_api/file={html.escape(path.as_posix(), quote=True)}"
+        items.append(
+            "<div class='pt-artrow'><span class='pt-articon'>"
+            "<svg viewBox='0 0 24 24' class='pt-ic'><path d='M6 3h8l4 4v14H6z'/><path d='M13 3v5h5'/></svg>"
+            f"</span><div class='pt-artmeta'><strong>{html.escape(name)}</strong>"
+            f"<small>{html.escape(subtitle)} · {size / 1024:.1f} KB</small></div>"
+            f"<a href='{href}' download>下载</a></div>"
+        )
+    return "<div class='pt-artlist'>" + "".join(items) + "</div>" + _frame_html(record)
+
+
+def _approval_summary_md(token) -> str:
+    if token is None or getattr(token, "status", None) != "pending":
+        return ""
+    adds = len(token.new.splitlines())
+    dels = len(token.old.splitlines())
+    origin = {"llm": "模型生成", "memory": "证据记忆", "manual": "人工提供"}.get(
+        token.proposer, token.proposer)
+    return (f"**修复补丁已生成**\n\n来源 {origin} · 风险 {token.risk} · 文件 `{token.path}`\n\n"
+            f"+{adds} −{dels}\n\n等待你的批准后应用；审批前不会改动游戏包。")
+
+
+def _patch_diff_html(token) -> str:
+    if token is None:
+        return "<div class='panel'><p>暂无待审批补丁。</p></div>"
+    lines = [f"<span class='diff-line meta'>--- {html.escape(token.path)} (old)</span>"]
+    lines += [f"<span class='diff-line del'>- {html.escape(l)}</span>"
+              for l in token.old.splitlines()]
+    lines += [f"<span class='diff-line add'>+ {html.escape(l)}</span>"
+              for l in token.new.splitlines()]
+    return ("<div class='panel pt-diffview'><strong>补丁差异</strong>"
+            "<pre class='diff-view'>" + "".join(lines) + "</pre></div>")
+
+
+def _run_id_for_pack(pack_path: str | None) -> str | None:
+    if not pack_path:
+        return None
+    target = pathlib.Path(pack_path).resolve()
+    for rec in _RUN_STORE.list(50):
+        if rec.pack_path and pathlib.Path(rec.pack_path).resolve() == target:
+            return rec.run_id
+    return None
+
+
+def _emit_run_event(run_id: str | None, kind: str, title: str, detail: dict) -> None:
+    if not run_id:
+        return
+    rec = _RUN_STORE.get(run_id)
+    if rec is None:
+        return
+    _RUN_STORE.append(run_id, RunEvent(len(rec.events), time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                       kind, title, detail, None))
 
 
 def _live_log_html(record) -> str:
@@ -2123,9 +2809,277 @@ def _event_message(event: dict) -> str:
                 f"{event.get('distinct_states', 0)} 状态 / {outcome}，开始整理结果。")
     if kind == "report_done":
         return "✅ 报告已生成。"
+    if kind == "regression":
+        done, total = event.get("done", 0), event.get("total", 0)
+        seed = event.get("seed")
+        if event.get("defect"):
+            return f"🔴 回归 seed {seed}：{done}/{total} · 新缺陷 `{event['defect']}`。"
+        if event.get("error"):
+            return f"⚠️ 回归 seed {seed}：{done}/{total} · 运行出错。"
+        return f"🧪 回归 seed {seed}：{done}/{total} 完成。"
+    if kind == "fix_started":
+        return "🔧 正在生成修复补丁…"
+    if kind == "fix_proposed":
+        return f"📝 补丁已生成待审批（{event.get('proposer')} · 风险 {event.get('risk')}）。"
+    if kind == "fix_applied":
+        return "✅ 补丁已批准并应用。" if event.get("ok") else "🔴 补丁已应用但未通过复验。"
+    if kind == "fix_rejected":
+        return "🚫 补丁已拒绝，游戏包未改动。"
     if kind == "busy":
         return "上一条分析还在运行，请等它完成后再发送。"
     return f"… {kind}"
+
+
+_TOOL_CARDS = (
+    ("载入游戏包", "▣"),
+    ("复现失败路径", "▶"),
+    ("核验源码与行为证据", "≡"),
+    ("生成最小修复补丁", "✎"),
+    ("执行回归 seed", "↻"),
+)
+_STATE_TEXT = {"done": ("✓", "完成"), "running": ("↻", "运行中"),
+               "pending": ("·", "待执行"), "review": ("!", "待审批"),
+               "rejected": ("✕", "已拒绝")}
+
+
+def _timeline_meta(kind: str, game: str, file: str | None, seed: int, policy: str) -> dict:
+    """工具卡 1 的真实绑定：文件数与入口 sha256 现读现算，不抄原型假数据。"""
+    import zipfile
+
+    files, entry_sha = 0, ""
+    try:
+        if kind == "analyze":
+            gdir = GAMES_DIR / game
+            files = _game_file_count(game)
+            index = gdir / "index.html"
+            if (gdir / "original").is_dir():
+                index = gdir / "original" / "index.html"
+            if index.is_file():
+                entry_sha = hashlib.sha256(index.read_bytes()).hexdigest()
+        elif file:
+            path = pathlib.Path(file)
+            entry_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.suffix.lower() == ".zip":
+                with zipfile.ZipFile(path) as zf:
+                    files = len(zf.namelist())
+            else:
+                files = 1
+    except (OSError, ValueError, zipfile.BadZipFile):
+        pass
+    return {"game": game if kind == "analyze" else "上传内容", "seed": seed,
+            "policy": policy, "files": files, "entry_sha": entry_sha, "pack_sha": "",
+            "sandbox": ("Linux · seccomp · 网络隔离" if sys.platform == "linux"
+                        else "Windows · 回环预览 · 无隔离")}
+
+
+def _card_dur(events: list[dict], start_kind: str, end_kind: str) -> str:
+    """卡片耗时＝首尾真实事件时间戳之差（秒级实测，未测量显示 —）。"""
+    from datetime import datetime
+
+    def stamp(kind):
+        ev = next((e for e in events if e.get("type") == kind and e.get("_at")), None)
+        if ev is None:
+            return None
+        try:
+            return datetime.fromisoformat(ev["_at"])
+        except ValueError:
+            return None
+
+    a, b = stamp(start_kind), stamp(end_kind)
+    if a is None or b is None or b < a:
+        return "—"
+    return f"{(b - a).total_seconds():.1f}s"
+
+
+def _tool_card(title: str, icon: str, sub: str, state: str, dur: str,
+               desc: str, mono: str, fold: str = "", open_card: bool = True) -> str:
+    glyph, text = _STATE_TEXT[state]
+    return (
+        f"<details class='pt-tool{' open' if open_card else ''}'>"
+        f"<summary><span class='pt-tool-ic'>{icon}</span>"
+        f"<span class='pt-tool-label'><strong>{html.escape(title)}</strong>"
+        f"<small>{html.escape(sub)}</small></span>"
+        f"<span class='pt-tool-state {state}'>{glyph} {text}</span>"
+        f"<span class='pt-duration'>{html.escape(dur)}</span></summary>"
+        f"<div class='pt-tool-detail'>{html.escape(desc)}<code>{html.escape(mono)}</code>"
+        f"{fold}</div></details>"
+    )
+
+
+def _fold(cls: str, label: str, rows: list[str]) -> str:
+    if not rows:
+        return ""
+    body = "".join(f"<div class='pt-fold-row'>{html.escape(r)}</div>" for r in rows)
+    return (f"<details class='pt-fold {cls}'><summary>{html.escape(label)}</summary>"
+            f"<div class='pt-fold-body'>{body}</div></details>")
+
+
+def _tool_timeline_html(events: list[dict], meta: dict) -> str:
+    """聊天高层工具卡序列：五卡＋缺陷卡，全部读数来自真实事件/产物/哈希。"""
+    kinds = [e.get("type") for e in events]
+
+    def has(*k):
+        return any(x in kinds for x in k)
+
+    def last(k):
+        return next((e for e in reversed(events) if e.get("type") == k), None)
+
+    steps = [e for e in events if e.get("type") == "step"]
+    probes = [e for e in events if e.get("type") == "probe"]
+    defect = last("defect")
+    epdone = last("episode_done") or last("trial_done")
+    critic = last("critic_review") or {}
+    fixp, fixa = last("fix_proposed"), last("fix_applied")
+    fixr, fixs = last("fix_rejected"), last("fix_started")
+    regs = [e for e in events if e.get("type") == "regression"]
+    files = meta.get("files", 0)
+    pack_sha = meta.get("pack_sha") or ""
+    entry_sha = meta.get("entry_sha") or ""
+    sha_chip = (f"pack_sha256={pack_sha[:12]}…" if pack_sha
+                else (f"entry_sha256={entry_sha[:12]}…" if entry_sha else "sha256=待绑定"))
+
+    s1 = "done" if has("browser_started", "trial_started", "stage") else (
+        "running" if has("waiting_browser") else "pending")
+    c1 = _tool_card(
+        _TOOL_CARDS[0][0], _TOOL_CARDS[0][1],
+        f"{meta.get('game', '')} · {files} files · sha256 已绑定" if entry_sha or pack_sha
+        else f"{meta.get('game', '')} · 等待载入",
+        s1, _card_dur(events, "waiting_browser", "browser_started"),
+        f"游戏包通过路径、体积与静态资源检查；运行环境：{meta.get('sandbox', '')}。",
+        f"{sha_chip} · files={files}", open_card=s1 != "pending")
+
+    nsteps = int(epdone.get("steps", len(steps))) if epdone else len(steps)
+    witness = defect.get("kind") if defect else "none"
+    replay = ("pack_saved" if pack_sha else ("待校验" if epdone else "运行中"))
+    outcome = ""
+    if epdone and "reached_win" in epdone:
+        outcome = " · 到达胜利结局" if epdone.get("reached_win") else " · 未到达胜利结局"
+    s2 = "done" if epdone else ("running" if has("step", "browser_started", "trial_started")
+                               else "pending")
+    step_rows = [f"第 {e.get('step')} 步 · {e.get('action')} · {str(e.get('hash', ''))[:12]}… · "
+                 f"{'新状态' if e.get('new') else '状态未变'}" for e in steps]
+    step_rows += [f"第 {e.get('step')} 步 · 可达性探测" for e in probes]
+    c2 = _tool_card(
+        _TOOL_CARDS[1][0], _TOOL_CARDS[1][1],
+        f"seed {meta.get('seed')} · {nsteps} 步 · witness={witness}{outcome}",
+        s2, (f"{int(epdone.get('wall_ms', 0)) / 1000:.1f}s" if epdone
+             else _card_dur(events, "browser_started", "step")),
+        "同一初始状态与动作序列可稳定复现；逐 step 明细收在下方折叠区。"
+        if epdone else "正在隔离环境逐步试玩并记录状态指纹。",
+        f"witness={witness} · steps={nsteps} · replay={replay}",
+        fold=_fold("pt-fold-steps", f"逐 step 明细（{len(step_rows)}）", step_rows),
+        open_card=s2 != "pending")
+
+    accepted = int(critic.get("accepted", 0))
+    rejected = int(critic.get("rejected", 0))
+    s3 = "done" if has("critic_review") else (
+        "running" if has("read_sources", "llm_started") else "pending")
+    c3 = _tool_card(
+        _TOOL_CARDS[2][0], _TOOL_CARDS[2][1],
+        f"Critic 复核 · {accepted} 条建议保留 · {rejected} 条拒绝" if has("critic_review")
+        else "等待源码与行为轨迹核验",
+        s3, _card_dur(events, "read_sources", "critic_review"),
+        "只允许引用本次上下文中的真实源码与真实动作轨迹；被拒建议不会进入报告。",
+        f"source_refs={int(critic.get('source_refs', 0))} · "
+        f"behavior_refs={int(critic.get('behavior_refs', 0))} · rejected={rejected}",
+        open_card=s3 != "pending")
+
+    if fixa:
+        s4 = "done" if fixa.get("ok") else "rejected"
+    elif fixr:
+        s4 = "rejected"
+    elif fixp:
+        s4 = "review"
+    elif fixs:
+        s4 = "running"
+    else:
+        s4 = "pending"
+    adds = int(fixp.get("adds", 0)) if fixp else 0
+    dels = int(fixp.get("dels", 0)) if fixp else 0
+    patch_path = str(fixp.get("path", "")) if fixp else ""
+    c4 = _tool_card(
+        _TOOL_CARDS[3][0], _TOOL_CARDS[3][1],
+        (f"+{adds} -{dels} · {pathlib.Path(patch_path).name} · 等待审批后应用"
+         if fixp else "等待修复请求"),
+        s4, _card_dur(events, "fix_started", "fix_proposed"),
+        ("补丁已批准并应用，复验读数见运行记录。" if fixa else
+         "补丁已拒绝，游戏包未改动。" if fixr else
+         "补丁只改最小必要行；审批前不会改动游戏包。" if fixp else
+         "复现包就绪后可在对话流发起修复请求。"),
+        (f"+{adds} -{dels} · {pathlib.Path(patch_path).name}" if fixp
+         else "files_changed=0"),
+        open_card=s4 != "pending")
+
+    if regs:
+        k = int(regs[-1].get("done", 0))
+        n = int(regs[-1].get("total", 0))
+        s5 = "done" if n and k >= n else "running"
+        sub5 = f"{k} / {n} 完成 · 当前 seed {regs[-1].get('seed')}"
+        mono5 = f"done={k}/{n} · errors={sum(1 for e in regs if e.get('error'))}"
+        reg_rows = [f"seed={e.get('seed')} · "
+                    + (f"新缺陷 {e.get('defect')}" if e.get("defect")
+                       else "运行出错" if e.get("error") else "通过")
+                    for e in regs]
+        dur5 = _card_dur(regs, "regression", "regression") if len(regs) > 1 else "—"
+        fold5 = _fold("pt-fold-reg", f"逐 seed 结果（{len(regs)}）", reg_rows)
+    else:
+        s5, sub5, mono5, dur5, fold5 = "pending", "等待补丁批准", "done=0/0", "—", ""
+    c5 = _tool_card(
+        _TOOL_CARDS[4][0], _TOOL_CARDS[4][1], sub5, s5, dur5,
+        "每个回归 seed 重跑同一缺陷路径；新增缺陷或崩溃都保留为失败分母。",
+        mono5, fold=fold5, open_card=s5 != "pending")
+
+    finding = ""
+    if defect:
+        kind = str(defect.get("kind", ""))
+        badge = "复现包已生成" if pack_sha else "检测器判定"
+        sig = str(defect.get("signature") or "")
+        finding = (
+            "<div class='pt-finding'><div class='pt-finding-head'>"
+            f"<span class='pt-sev'>{html.escape(kind)}</span>"
+            f"<strong>{html.escape(kind)} · 第 {defect.get('step')} 步</strong>"
+            f"<span class='pt-evidence-badge'>✓ {badge}</span></div>"
+            f"<p>{html.escape(sig) if sig else '失败路径由确定性检测器在本步判定开火。'}</p>"
+            f"<div class='pt-code-ref'><code>witness={html.escape(kind)} · "
+            f"step={defect.get('step')}</code></div></div>"
+        )
+
+    now = time.strftime("%H:%M")
+    chips = "".join(
+        f"<span class='pt-chip'>{html.escape(c)}</span>"
+        for c in (f"游戏包 {meta.get('game', '')}", str(meta.get("policy", "")),
+                  f"seed {meta.get('seed')}", "证据约束已开启"))
+    return (
+        "<div class='pt-session-intro'><div class='pt-eyebrow'>HTML5 QA / FIX AGENT</div>"
+        f"<h2>{html.escape(str(meta.get('game', '')))} 试玩会话</h2>"
+        "<p>过程与证据实时写入本对话流；结论、产物与运行状态在右栏检查器。</p>"
+        f"<div class='pt-intro-chips'>{chips}</div></div>"
+        f"<div class='pt-toolcard'><div class='pt-msg-head'><span class='pt-avatar'>P</span>"
+        f"<strong>PlayTest</strong><time>{now}</time></div>"
+        f"{c1}{c2}{c3}{c4}{c5}{finding}</div>"
+    )
+
+
+def _refresh_timeline_chat(state, request: gr.Request | None = None):
+    """修复/审批动作后，用运行记录重渲染该会话最后一张工具卡消息。"""
+    chat_id = getattr(request, "session_hash", None)
+    run_id = (state or {}).get("_run_id")
+    meta = (state or {}).get("_tl_meta")
+    if not chat_id or not run_id or not meta:
+        return gr.skip()
+    with _CHAT_STATE_LOCK:
+        canonical = _CHAT_CANONICAL_HISTORIES.get(chat_id)
+        history = list(canonical) if canonical is not None else None
+    if history is None:
+        return gr.skip()
+    idx = next((i for i in range(len(history) - 1, -1, -1)
+                if isinstance(history[i].get("content"), str)
+                and history[i]["content"].startswith("<div class='pt-session-intro'>")), None)
+    if idx is None:
+        return gr.skip()
+    history[idx]["content"] = _tool_timeline_html(_record_events(run_id), meta)
+    _store_canonical_history(chat_id, history)
+    return history
 
 
 @_thread_affine
@@ -2180,6 +3134,9 @@ def stream_action(kind: str, game: str, file: str | None, url: str | None,
             yield history, state
         return
     turn_start = len(history)
+    meta = _timeline_meta(kind, game, file, seed, policy)
+    state["_tl_meta"] = meta
+    timeline_idx: int | None = None
     result_box: dict[str, Any] = {}
     cancel_event = _stream_cancel or threading.Event()
     with _CHAT_STATE_LOCK:
@@ -2326,8 +3283,21 @@ def stream_action(kind: str, game: str, file: str | None, url: str | None,
                 break
             if event.get("type") == "busy":
                 busy_seen = True
+                with _chat_publish_lock(chat_id):
+                    history.append({"role": "assistant", "content": _event_message(event)})
+                    last_update = time.monotonic()
+                    publish()
+                    yield history, state
+                continue
             with _chat_publish_lock(chat_id):
-                history.append({"role": "assistant", "content": _event_message(event)})
+                # 高层工具卡：同一条消息随真实事件更新，不再逐 step 平铺 flooding。
+                content = _tool_timeline_html(
+                    _record_events(run_record.run_id if run_record else None), meta)
+                if timeline_idx is None:
+                    history.append({"role": "assistant", "content": content})
+                    timeline_idx = len(history) - 1
+                else:
+                    history[timeline_idx]["content"] = content
                 last_update = time.monotonic()
                 publish()
                 yield history, state
@@ -2337,6 +3307,15 @@ def stream_action(kind: str, game: str, file: str | None, url: str | None,
             history.append({"role": "assistant", "content": f"❌ {result_box['error']}"})
         else:
             outcome = result_box["outcome"]
+            if outcome.pack_path:
+                try:
+                    meta["pack_sha"] = hashlib.sha256(
+                        pathlib.Path(outcome.pack_path).read_bytes()).hexdigest()
+                except OSError:
+                    pass
+            if timeline_idx is not None:
+                history[timeline_idx]["content"] = _tool_timeline_html(
+                    _record_events(run_record.run_id if run_record else None), meta)
             history.append({"role": "assistant", "content": outcome.report})
             state["_pack_path"] = outcome.pack_path
         finish()
@@ -2368,9 +3347,7 @@ def stream_action_with_pack(kind: str, game: str, file: str | None, url: str | N
     for next_history, next_state in stream_action(
             kind, game, file, url, history, state, session_key=session_key,
             arm=arm, policy=policy, seed=seed):
-        pack_path = next_state.get("_pack_path")
-        enabled = gr.update(interactive=pack_path is not None)
-        yield next_history, next_state, pack_path, enabled, enabled
+        yield next_history, next_state, next_state.get("_pack_path")
 
 
 def _stream_analyze(game, file, url, history, state, arm=None, policy="curiosity",
@@ -2468,13 +3445,15 @@ def _sessions_html(query: str = "") -> str:
         label = f"{record.game} {record.status}"
         if q and q not in label.lower():
             continue
+        status_line, tone = _session_status(record)
+        when = _session_when(record)
         rows.append(
-            f"<div class='pt-session'><span class='pt-dot'></span>"
+            f"<div class='pt-sess pt-session'><span class='pt-dot {tone}'></span>"
             f"<div><div class='pt-session-name'>{html.escape(record.game)}</div>"
-            f"<div class='pt-session-meta'>{html.escape(record.status)} · "
-            f"{html.escape(record.started_at[11:19])}</div></div></div>"
+            f"<div class='pt-session-meta'>{html.escape(status_line)} · "
+            f"{html.escape(when)}</div></div></div>"
         )
-        if len(rows) >= 6:
+        if len(rows) >= 4:
             break
     return "".join(rows) or "<div class='pt-session-meta'>暂无匹配会话；发送一次分析后在这里查看。</div>"
 
@@ -2495,44 +3474,62 @@ def build() -> gr.Blocks:
     arms = [(lbl, val) for lst in ARMS.values() for (lbl, val) in lst]
 
     with gr.Blocks(title="PlayTest · AI 试玩员", delete_cache=(300, 1800)) as demo:
-        gr.HTML(_HEADER)
+        gr.HTML(_header_html())
         with gr.Row(elem_classes=["pt-topactions"]):
             share_btn = gr.Button("分享", elem_classes=["pt-topbtn"])
             top_export_btn = gr.Button("导出", variant="primary", elem_classes=["pt-topbtn"])
         with gr.Row(elem_classes=["console", "agent-console"]):
             with gr.Column(scale=1, elem_classes=["rail", "rail-left", "pt-sidebar"]):
-                new_session_btn = gr.Button("新建试玩", elem_classes=["pt-new"])
-                with gr.Row(elem_classes=["pt-nav"]):
-                    nav_work = gr.Button("工作台", elem_classes=["pt-navbtn"])
-                    nav_runs = gr.Button("运行历史", elem_classes=["pt-navbtn"])
-                    nav_games = gr.Button("游戏库", elem_classes=["pt-navbtn"])
-                    nav_fix = gr.Button("修复审查", elem_classes=["pt-navbtn"])
+                new_session_btn = gr.Button("新建试玩", elem_classes=["pt-new"],
+                                            elem_id="pt-new-btn")
+                with gr.Column(elem_classes=["pt-nav"]):
+                    with gr.Row(elem_classes=["pt-navrow"]):
+                        nav_work = gr.Button("工作台", elem_classes=["pt-navbtn"])
+                    with gr.Row(elem_classes=["pt-navrow"]):
+                        nav_runs = gr.Button("运行历史", elem_classes=["pt-navbtn"])
+                        nav_runs_count = gr.HTML(
+                            f"<span class='pt-navcount'>{len(_run_choices())}</span>",
+                            elem_classes=["pt-navcount-wrap"])
+                    with gr.Row(elem_classes=["pt-navrow"]):
+                        nav_games = gr.Button("游戏库", elem_classes=["pt-navbtn"])
+                    with gr.Row(elem_classes=["pt-navrow"]):
+                        nav_fix = gr.Button("修复审查", elem_classes=["pt-navbtn"])
+                        nav_fix_count = gr.HTML(
+                            f"<span class='pt-navcount alert'>"
+                            f"{_pending_review_count(_RUN_STORE.list(20))}</span>",
+                            elem_classes=["pt-navcount-wrap"])
                 session_search = gr.Textbox(placeholder="搜索会话、工具或操作", show_label=False,
                                             elem_id="pt-search")
                 gr.HTML("<div class='rail-title'>最近会话</div>")
                 sessions = gr.HTML(_sessions_html(), elem_classes=["pt-sessions"])
-                gr.HTML("<div class='rail-title'>分析上下文</div>")
-                analysis_game = gr.Dropdown(["2048"] + [g for g in names if g != "2048"],
-                                            value="2048", label="分析的游戏", interactive=True,
-                                            info="选一个游戏让 AI 试玩＋读码分析。2048 是 MIT 精品演示，零接入即可分析。")
-                gr.HTML("<div class='rail-title'>高级选项 · 臂/策略/种子</div>")
-                arm = gr.Dropdown(arms, value="?maxgap=6", label="缺陷臂", interactive=True,
-                                  info="要不要故意埋个 bug 来演示？「有缺陷臂」=已埋 bug，看 AI 能否找出；「干净臂」=正常游戏，AI 应报告没问题。")
-                policy = gr.Dropdown(sorted(POLICIES), value="curiosity", label="策略", interactive=True,
-                                     info="AI 用什么思路玩：curiosity 好奇探索（推荐）· clue 按线索 · random 随机 · llm 靠大模型（需配置端点）。")
-                seed = gr.Number(value=20261105, precision=0, label="随机种子", interactive=True,
-                                 info="重玩编号：同一数字=同一种玩法可精确重放；换个数字=换种玩法再找。")
-                gr.HTML("<div class='rail-title'>上传你的游戏</div>")
-                upload_file = gr.File(label="游戏 HTML 或 zip", file_types=[".html", ".zip"],
-                                      file_count="single")
-                upload_url = gr.Textbox(label="或游戏 URL", placeholder="https://你的游戏地址")
-                upload_btn = gr.Button("上传并分析", elem_classes=["step-btn", "step-2"])
-                gr.HTML("<div class='rail-title'>演示场景</div>")
-                preset_hint = gr.Markdown("点下面任一演示，再在对话里输入「分析当前游戏」。",
-                                          elem_classes=["preset-hint"])
-                preset_btns = []
-                for label, g, a, p, s, hint in _PRESETS:
-                    preset_btns.append((gr.Button(label, elem_classes=["preset-btn"]), (g, a, p, s, hint)))
+                gr.HTML(_sandbox_html(), elem_classes=["pt-envwrap"])
+                settings_btn = gr.Button("设置与文档", elem_classes=["pt-navbtn", "pt-settings"])
+                # 收纳：旧控制面板移到首屏折叠线以下（沙箱脚注＋设置之后），包进可折叠 Accordion。
+                # 默认展开而非闭合：闭合会把控件移出 innerText 与命中测试，破坏 release_ui 的
+                # 首屏文案门与上传点击 e2e（断言不可改）；展开但置于折叠线以下同样得到干净首屏。
+                with gr.Accordion("高级设置", open=True, elem_classes=["pt-advanced"]):
+                    gr.HTML("<div class='rail-title'>分析上下文</div>")
+                    analysis_game = gr.Dropdown(["2048"] + [g for g in names if g != "2048"],
+                                                value="2048", label="分析的游戏", interactive=True,
+                                                info="选一个游戏让 AI 试玩＋读码分析。2048 是 MIT 精品演示，零接入即可分析。")
+                    gr.HTML("<div class='rail-title'>高级选项 · 臂/策略/种子</div>")
+                    arm = gr.Dropdown(arms, value="?maxgap=6", label="缺陷臂", interactive=True,
+                                      info="要不要故意埋个 bug 来演示？「有缺陷臂」=已埋 bug，看 AI 能否找出；「干净臂」=正常游戏，AI 应报告没问题。")
+                    policy = gr.Dropdown(sorted(POLICIES), value="curiosity", label="策略", interactive=True,
+                                         info="AI 用什么思路玩：curiosity 好奇探索（推荐）· clue 按线索 · random 随机 · llm 靠大模型（需配置端点）。")
+                    seed = gr.Number(value=20261105, precision=0, label="随机种子", interactive=True,
+                                     info="重玩编号：同一数字=同一种玩法可精确重放；换个数字=换种玩法再找。")
+                    gr.HTML("<div class='rail-title'>上传你的游戏</div>")
+                    upload_file = gr.File(label="游戏 HTML 或 zip", file_types=[".html", ".zip"],
+                                          file_count="single", elem_id="pt-upload")
+                    upload_url = gr.Textbox(label="或游戏 URL", placeholder="https://你的游戏地址")
+                    upload_btn = gr.Button("上传并分析", elem_classes=["step-btn", "step-2"])
+                    gr.HTML("<div class='rail-title'>演示场景</div>")
+                    preset_hint = gr.Markdown("点下面任一演示，再在对话里输入「分析当前游戏」。",
+                                              elem_classes=["preset-hint"])
+                    preset_btns = []
+                    for label, g, a, p, s, hint in _PRESETS:
+                        preset_btns.append((gr.Button(label, elem_classes=["preset-btn"]), (g, a, p, s, hint)))
             with gr.Column(scale=4, elem_classes=["stage-col", "chat-core"]):
                 chat_state = gr.State({})
                 pack_state = gr.State(None)
@@ -2540,21 +3537,42 @@ def build() -> gr.Blocks:
                     [{"role": "assistant", "content": _CHAT_EMPTY_GUIDE}],
                     label="AI 试玩对话", height=600, elem_classes=["panel"],
                     sanitize_html=True, allow_tags=False)
-                chat_input = gr.Textbox(placeholder="输入“分析当前游戏”，或粘贴游戏 URL 后回车…",
-                                        show_label=False, elem_id="chat-input")
-                send_btn = gr.Button("开始分析", variant="primary", elem_classes=["chat-send"])
+                with gr.Column(visible=False, elem_classes=["pt-approval"]) as approval_card:
+                    approval_summary = gr.Markdown("", elem_classes=["pt-approval-summary"])
+                    with gr.Row(elem_classes=["pt-approval-actions"]):
+                        view_diff_btn = gr.Button("查看差异", elem_classes=["pt-approval-view"])
+                        reject_btn = gr.Button("拒绝", elem_classes=["step-btn", "step-2"],
+                                               interactive=False)
+                        approve_btn = gr.Button("批准并应用", variant="primary",
+                                                elem_classes=["step-btn", "step-3"],
+                                                interactive=False)
+                with gr.Column(elem_classes=["pt-composer"]):
+                    chat_input = gr.Textbox(placeholder="让 PlayTest 继续分析、复现或修复…",
+                                            show_label=False, elem_id="chat-input")
+                    with gr.Row(elem_classes=["pt-composer-bar"]):
+                        with gr.Row(elem_classes=["pt-composer-chips"]):
+                            chip_attach = gr.Button("附件", elem_classes=["pt-chip"])
+                            chip_game = gr.Button("@ 游戏包", elem_classes=["pt-chip"])
+                            chip_replay = gr.Button("复现", elem_classes=["pt-chip"])
+                            chip_fix = gr.Button("修复", elem_classes=["pt-chip"])
+                            chip_evidence = gr.Button("证据", elem_classes=["pt-chip"])
+                        gr.HTML("<span class='pt-modelabel'>Agent 模式</span>")
+                        send_btn = gr.Button("发送", variant="primary", elem_classes=["chat-send"])
             with gr.Column(scale=1, elem_classes=["rail", "rail-right", "pt-inspector"]):
-                replay_btn = gr.Button("复现", elem_classes=["step-btn", "step-2"], interactive=False)
-                fix_btn = gr.Button("修复", elem_classes=["step-btn", "step-3"], interactive=False)
                 with gr.Tabs(elem_classes=["pt-inspector-tabs"]) as inspector:
-                    with gr.Tab("运行"):
+                    with gr.Tab("运行") as tab_run:
                         llm_banner = gr.Markdown(_llm_banner(), elem_classes=["status-banner"])
+                        progress = gr.HTML(_progress_html(None), elem_classes=["pt-progress-wrap"])
+                        metrics = gr.HTML(_metrics_html(None), elem_classes=["pt-metrics-wrap"])
+                        gr.HTML("<div class='pt-section-title'>运行步骤"
+                                "<a class='pt-textbtn' href='#pt-timeline'>展开全部</a></div>")
+                        steps = gr.HTML(_steps_html(None), elem_classes=["pt-steps-wrap"])
+                        live_log = gr.HTML(_live_log_html(None), elem_classes=["pt-live-wrap"])
                         embed = gr.HTML(_EMPTY_STATE, label="游戏画面", elem_classes=["stage"])
                         verdict = gr.Markdown("", elem_classes=["panel"])
                         run_history = gr.Dropdown(_run_choices(), label="最近运行", interactive=True)
-                        timeline = gr.HTML(_timeline_html(None), elem_classes=["panel"])
-                        metrics = gr.HTML(_metrics_html(None), elem_classes=["pt-metrics-wrap"])
-                        live_log = gr.HTML(_live_log_html(None), elem_classes=["pt-live-wrap"])
+                        timeline = gr.HTML(_timeline_html(None), elem_classes=["panel"],
+                                           elem_id="pt-timeline")
                         export_btn = gr.Button("导出报告", elem_classes=["step-btn", "step-2"])
                         export_md = gr.File(label="Markdown 报告", interactive=False)
                         export_json = gr.File(label="JSON 报告", interactive=False)
@@ -2564,7 +3582,8 @@ def build() -> gr.Blocks:
                         with gr.Accordion("开发者细节（原始状态 / 决策流 / 技术披露）", open=False):
                             state_tbl = gr.Markdown("", elem_classes=["panel"])
                             stream = gr.Markdown("", elem_classes=["panel"])
-                    with gr.Tab("产物"):
+                    with gr.Tab("产物") as tab_art:
+                        artifacts = gr.HTML(_artifacts_html(None), elem_classes=["pt-artwrap"])
                         pack_out = gr.File(label="下载的复现包", interactive=False)
                         pack_out.GRADIO_CACHE = str(WORK / "packs")
                         paste = gr.Textbox(label="或粘贴一份复现包 JSON", lines=6,
@@ -2582,13 +3601,10 @@ def build() -> gr.Blocks:
                                          value="var gap = i === 0 ? 0 : 1 + Math.floor(Math.random() * Math.min(G.maxGap, G.reach));")
                         approval_md = gr.Markdown("", elem_classes=["panel"])
                         approval_state = gr.State(None)
-                        approve_btn = gr.Button("批准补丁", elem_classes=["step-btn", "step-3"],
-                                                interactive=False)
-                        reject_btn = gr.Button("拒绝", elem_classes=["step-btn", "step-2"],
-                                               interactive=False)
                         fix_md = gr.Markdown("", elem_classes=["panel"])
                         fix_json = gr.JSON(label="fix result")
-                    with gr.Tab("差异"):
+                    with gr.Tab("差异") as tab_diff:
+                        patch_diff = gr.HTML(_patch_diff_html(None), elem_classes=["pt-diffwrap"])
                         compare_a = gr.Dropdown(_run_choices(), label="对比 A", interactive=True)
                         compare_b = gr.Dropdown(_run_choices(), label="对比 B", interactive=True)
                         compare_btn = gr.Button("对比两次运行", elem_classes=["step-btn", "step-2"])
@@ -2597,7 +3613,7 @@ def build() -> gr.Blocks:
                         issue_md = gr.Markdown("", elem_classes=["panel"])
                         issue_file = gr.File(label="GitHub Issue 草稿", interactive=False)
                         issue_file.GRADIO_CACHE = str(WORK / "exports")
-                    with gr.Tab("文档"):
+                    with gr.Tab("文档") as tab_docs:
                         gr.Markdown(_BENCH_DOC, elem_classes=["panel"])
                         gr.Markdown(_INTEGRATE_DOC, elem_classes=["panel"])
                         gr.Markdown(_llm_banner(), elem_classes=["status-banner"])
@@ -2621,21 +3637,46 @@ def build() -> gr.Blocks:
 
         upload_file.async_move_resource_to_block_cache = intake
 
+        def _tab_counts(record):
+            n_art = len(_artifact_paths(record))
+            pairs = _diff_pair_count(_RUN_STORE.list(20))
+            return gr.update(label=f"产物 {n_art}"), gr.update(label=f"差异 {pairs}")
+
         def refresh_runs():
             choices = _run_choices()
             latest = choices[0][1] if choices else None
+            record = _RUN_STORE.get(latest) if latest else None
+            art_label, diff_label = _tab_counts(record)
+            records = _RUN_STORE.list(20)
             return (
                 gr.update(choices=choices, value=latest),
-                _timeline_html(_RUN_STORE.get(latest) if latest else None),
+                _timeline_html(record),
                 gr.update(choices=choices),
                 gr.update(choices=choices),
-                _metrics_html(_RUN_STORE.get(latest) if latest else None),
-                _live_log_html(_RUN_STORE.get(latest) if latest else None),
+                _metrics_html(record),
+                _live_log_html(record),
+                _progress_html(record),
+                _steps_html(record),
+                _artifacts_html(record),
+                _sessions_html(),
+                art_label,
+                diff_label,
+                f"<span class='pt-navcount'>{len(choices)}</span>",
+                f"<span class='pt-navcount alert'>{_pending_review_count(records)}</span>",
             )
+
+        refresh_out = [run_history, timeline, compare_a, compare_b, metrics, live_log,
+                       progress, steps, artifacts, sessions, tab_art, tab_diff,
+                       nav_runs_count, nav_fix_count]
 
         def show_run(run_id):
             record = _RUN_STORE.get(run_id) if run_id else None
-            return (_timeline_html(record), _metrics_html(record), _live_log_html(record))
+            art_label, diff_label = _tab_counts(record)
+            return (_timeline_html(record), _metrics_html(record), _live_log_html(record),
+                    _progress_html(record), _steps_html(record), _artifacts_html(record),
+                    art_label, diff_label)
+
+        show_out = [timeline, metrics, live_log, progress, steps, artifacts, tab_art, tab_diff]
 
         def compare_runs(run_a, run_b):
             return _comparison_html(_RUN_STORE.get(run_a), _RUN_STORE.get(run_b))
@@ -2668,23 +3709,23 @@ def build() -> gr.Blocks:
             return render_issue(record, pack), str(path)
 
         chat_event = {"trigger_mode": "multiple", "concurrency_limit": None}
-        chat_outputs = [chatbot, chat_state, pack_state, replay_btn, fix_btn]
+        chat_outputs = [chatbot, chat_state, pack_state]
         upload_btn.click(_stream_upload, [analysis_game, upload_file, upload_url, chatbot, chat_state,
                                           arm, policy, seed],
                          chat_outputs, **chat_event) \
             .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
-            .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+            .then(refresh_runs, None, refresh_out)
         send_btn.click(_stream_send, [chat_input, analysis_game, upload_file, upload_url, chatbot, chat_state,
                                       arm, policy, seed],
                        chat_outputs, js=_CLEAR_CHAT_INPUT_JS, **chat_event) \
             .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
-            .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+            .then(refresh_runs, None, refresh_out)
         chat_input.submit(_stream_send, [chat_input, analysis_game, upload_file, upload_url, chatbot, chat_state,
                                          arm, policy, seed],
                           chat_outputs, js=_CLEAR_CHAT_INPUT_JS, **chat_event) \
             .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
-            .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
-        run_history.change(show_run, [run_history], [timeline, metrics, live_log])
+            .then(refresh_runs, None, refresh_out)
+        run_history.change(show_run, [run_history], show_out)
         run_history.change(lambda: _sessions_html(), None, [sessions])
         session_search.change(lambda q: _sessions_html(q), [session_search], [sessions])
         export_btn.click(export_run, [run_history], [export_md, export_json])
@@ -2695,15 +3736,35 @@ def build() -> gr.Blocks:
         nav_runs.click(lambda: gr.Tabs(selected=0), None, [inspector])
         nav_games.click(lambda: gr.Tabs(selected=3), None, [inspector])
         nav_fix.click(lambda: gr.Tabs(selected=1), None, [inspector])
+        settings_btn.click(lambda: gr.Tabs(selected=3), None, [inspector])
         compare_btn.click(compare_runs, [compare_a, compare_b], [comparison])
         issue_btn.click(export_issue, [run_history], [issue_md, issue_file])
-        replay_btn.click(do_replay, [pack_state, paste], [replay_md, replay_json])
-        fix_btn.click(propose_fix, [analysis_game, pack_state, old, new, fix_json],
-                      [approval_md, approval_state, approve_btn, reject_btn],
-                      concurrency_id="fix-output", concurrency_limit=1)
+        # composer chips：附件/@游戏包 聚焦既有输入；复现/修复/证据 接既有动作。
+        chip_attach.click(None, None, None, js="""() => {
+            const root = document.getElementById('pt-upload');
+            const scope = root || document.querySelector('.rail-left');
+            if (scope) scope.scrollIntoView({block: 'center'});
+            const input = scope && scope.querySelector('input[type="file"]');
+            if (input) input.click();
+        }""")
+        chip_game.click(None, None, None, js="""() => {
+            const field = document.querySelector('input[aria-label="分析的游戏"]');
+            if (field) { field.scrollIntoView({block: 'center'}); field.focus(); field.click(); }
+        }""")
+        chip_replay.click(do_replay, [pack_state, paste], [replay_md, replay_json]) \
+            .then(lambda: gr.Tabs(selected=1), None, [inspector])
+        chip_fix.click(propose_fix, [analysis_game, pack_state, old, new, fix_json],
+                       [approval_md, approval_state, approve_btn, reject_btn],
+                       concurrency_id="fix-output", concurrency_limit=1) \
+            .then(refresh_runs, None, refresh_out) \
+            .then(_refresh_timeline_chat, [chat_state], [chatbot])
+        chip_evidence.click(export_run, [run_history], [export_md, export_json]) \
+            .then(lambda: gr.Tabs(selected=0), None, [inspector])
         approve_btn.click(apply_fix, [analysis_game, pack_state, approval_state, fix_json, verdict],
                           [fix_md, fix_json, approval_md, approve_btn, reject_btn, approval_state, verdict],
-                          concurrency_id="fix-output", concurrency_limit=1)
+                          concurrency_id="fix-output", concurrency_limit=1) \
+            .then(refresh_runs, None, refresh_out) \
+            .then(_refresh_timeline_chat, [chat_state], [chatbot])
         pack_state.change(
             _reset_fix_outputs, [pack_state],
             [fix_json, fix_md, approval_md, approval_state, approve_btn, reject_btn, verdict],
@@ -2711,14 +3772,21 @@ def build() -> gr.Blocks:
         )
         reject_btn.click(reject_fix, [approval_state, pack_state],
                          [approval_md, approval_state, approve_btn, reject_btn],
-                         concurrency_id="fix-output", concurrency_limit=1)
+                         concurrency_id="fix-output", concurrency_limit=1) \
+            .then(refresh_runs, None, refresh_out) \
+            .then(_refresh_timeline_chat, [chat_state], [chatbot])
+        approval_state.change(
+            lambda tok: (gr.update(visible=bool(tok and getattr(tok, "status", None) == "pending")),
+                         _approval_summary_md(tok)),
+            [approval_state], [approval_card, approval_summary])
+        view_diff_btn.click(lambda tok: (gr.Tabs(selected=2), _patch_diff_html(tok)),
+                            [approval_state], [inspector, patch_diff])
         for btn, (g, a, p, s, hint) in preset_btns:
             btn.click(lambda g=g, a=a, p=p, s=s, hint=hint: _apply_preset(g, a, p, s, hint),
                       None, [analysis_game, arm, policy, seed, preset_hint])
         # 下拉与时间线在建服时只是快照；新页面加载必须重读 RunStore，
         # 否则对比选择会停在服务启动那一刻的历史（容器里只有 1 条）。
-        demo.load(refresh_runs, None, [run_history, timeline, compare_a, compare_b, metrics, live_log])
-        demo.load(lambda: _sessions_html(), None, [sessions])
+        demo.load(refresh_runs, None, refresh_out)
     return demo
 
 

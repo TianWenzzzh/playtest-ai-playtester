@@ -169,12 +169,25 @@ def run_episode(
     sandboxed: bool = False,
     progress: Callable[[dict], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    frame_dir: Path | None = None,
 ) -> EpisodeResult:
     t0 = time.time()
 
     def emit(event: dict) -> None:
         if progress is not None:
             progress(event)
+
+    def capture_frame(tag: str) -> str | None:
+        """缺陷发现时落一张真实截图（仅 UI 传入 frame_dir 时启用）。"""
+        if frame_dir is None:
+            return None
+        try:
+            frame_dir.mkdir(parents=True, exist_ok=True)
+            path = frame_dir / f"{tag}.png"
+            env.page.screenshot(path=str(path))
+            return str(path)
+        except Exception:  # noqa: BLE001 - 截图失败不应拖垮缺陷判定
+            return None
 
     def is_cancelled() -> bool:
         return cancelled is not None and cancelled()
@@ -266,9 +279,11 @@ def run_episode(
             if defect:
                 defect["found_by_step"] = step_i
                 defect["detail"] = {**defect.get("detail", {}), "witness_prefix": list(history)}
+                frame = capture_frame(f"{seed}-{step_i + 1}-{defect['kind']}-{int(time.time() * 1000)}")
                 emit({"type": "defect", "kind": defect["kind"], "step": step_i + 1,
                       "signature": defect.get("signature"),
-                      "witness": defect["detail"].get("witness_prefix")})
+                      "witness": defect["detail"].get("witness_prefix"),
+                      "frame": frame})
                 if hasattr(policy, "note_dead_end"):
                     policy.note_dead_end(snap.hash, defect["kind"])
                 result = EpisodeResult(
@@ -315,10 +330,12 @@ def run_episode(
                                               "（本局以失败告终，尸检确认此前已无赢的路径）"}
                     result.defect = post
                     result.pack = recorder.record_defect(post)
+                    frame = capture_frame(f"{seed}-pm-{post['kind']}-{int(time.time() * 1000)}")
                     emit({"type": "defect", "kind": post["kind"],
                           "step": post["found_by_step"] + 1,
                           "signature": post.get("signature"),
-                          "witness": post["detail"].get("witness_prefix")})
+                          "witness": post["detail"].get("witness_prefix"),
+                          "frame": frame})
         if is_cancelled():
             return cancelled_result()
         result.wall_ms = int((time.time() - t0) * 1000)

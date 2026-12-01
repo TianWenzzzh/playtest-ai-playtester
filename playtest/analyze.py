@@ -110,6 +110,13 @@ def analyze_game(game_dir: Path, episode: Any, client: LLMClient,
             accepted=report.evidence_counts.get("accepted", 0),
             rejected=report.evidence_counts.get("rejected", 0),
         )
+        # 真实引用分型计数：只数通过核验的建议里 source / behavior 证据各几条。
+        report.critic["source_refs"] = sum(
+            1 for s in report.suggestions
+            if isinstance(s.evidence, dict) and s.evidence.get("type") == "source")
+        report.critic["behavior_refs"] = sum(
+            1 for s in report.suggestions
+            if isinstance(s.evidence, dict) and s.evidence.get("type") == "behavior")
         if progress is not None:
             progress({"type": "critic_review", **report.critic})
         return report

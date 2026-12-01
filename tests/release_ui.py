@@ -21,6 +21,12 @@ from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from benchmark.run import BENCHMARK_EPISODES  # noqa: E402  (基准局数真值，UI 三 tile 同源)
+import playtest.ui as ui  # noqa: E402  (差异计数/审查计数的纯判据同源)
+
+SANDBOX_LINE = ("Linux · seccomp · 网络隔离" if sys.platform == "linux"
+                else "Windows · 回环预览 · 无隔离")
+COMPOSER_PLACEHOLDER = "让 PlayTest 继续分析、复现或修复…"
 OUT = ROOT / "out" / "release_ui" / (
     datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
 )
@@ -121,7 +127,7 @@ def open_page(browser: Any, url: str, errors: list[dict[str, str]]) -> Any:
     page = browser.new_page(viewport={"width": 1440, "height": 1100})
     attach_error_recorder(page, errors)
     page.goto(url, wait_until="domcontentloaded", timeout=90_000)
-    page.get_by_role("button", name="开始分析", exact=True).wait_for(
+    page.get_by_role("button", name="发送", exact=True).wait_for(
         state="visible", timeout=60_000,
     )
     page.wait_for_function(
@@ -295,7 +301,8 @@ def pick(page: Any, label: str, value: str) -> None:
 
 
 def open_tab(page: Any, name: str) -> None:
-    page.get_by_role("tab", name=name, exact=True).click()
+    # 页签 label 带真实计数徽标（如「产物 3」），故用子串匹配而非全等。
+    page.get_by_role("tab", name=name, exact=False).click()
 
 
 def fill_textbox(page: Any, field: Any, value: str) -> None:
@@ -319,6 +326,209 @@ def upload_report_issues(text: str) -> list[str]:
 def mobile_overflow_issues(scroll_width: int, client_width: int) -> list[str]:
     """T3：窄屏页面级横向溢出（宽表应内部横滚，不撑破页面）。"""
     return ["mobile-overflow"] if scroll_width > client_width else []
+
+
+def collect_workbench_static(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const txt = document.body.innerText || '';
+            const chips = [...document.querySelectorAll('.pt-composer .pt-chip')]
+                .map(e => (e.innerText || '').trim());
+            const metrics = [...document.querySelectorAll('.pt-metric')]
+                .map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim());
+            const steps = [...document.querySelectorAll('.pt-steps li')];
+            const pill = document.querySelector('.pt-modelpill');
+            return {
+                chips, metrics,
+                stepCount: steps.length,
+                progress: !!document.querySelector('.pt-progress'),
+                agentMode: txt.includes('Agent 模式'),
+                sandbox: txt.includes('本地沙箱'),
+                sandboxLine: txt.includes(SANDBOX_LINE_JS),
+                settings: [...document.querySelectorAll('button')]
+                    .some(b => (b.innerText || '').trim() === '设置与文档'),
+                pill: pill ? (pill.innerText || '').trim() : null,
+                send: [...document.querySelectorAll('button')]
+                    .filter(b => (b.innerText || '').trim() === '发送').length,
+            };
+        }""".replace("SANDBOX_LINE_JS", json.dumps(SANDBOX_LINE))
+    )
+
+
+def static_issues(data: dict[str, Any]) -> list[str]:
+    """纯判据：原型观感齐套（composer chips / Agent 模式 / 发送 / 三 tile / 六步 / 进度 / 沙箱诚实 / 模型 pill / 设置）。"""
+    issues: list[str] = []
+    want_chips = ["附件", "@ 游戏包", "复现", "修复", "证据"]
+    if len(data["chips"]) < 5 or not all(
+            any(w in c for c in data["chips"]) for w in want_chips):
+        issues.append("composer-chips")
+    if not data["agentMode"] or data["send"] != 1:
+        issues.append("composer-send")
+    if len(data["metrics"]) != 3 or not any("基准局" in m for m in data["metrics"]) \
+            or not any("缺陷" in m for m in data["metrics"]) \
+            or not any("错误" in m for m in data["metrics"]):
+        issues.append("metrics-3tile")
+    if not any(str(BENCHMARK_EPISODES) in m for m in data["metrics"] if "基准局" in m):
+        issues.append("metrics-benchmark-episodes")
+    if data["stepCount"] != 6:
+        issues.append("steps-six")
+    if not data["progress"]:
+        issues.append("progress")
+    if not data["sandbox"] or not data["sandboxLine"]:
+        issues.append("sandbox-honest")
+    if not data["settings"]:
+        issues.append("settings-docs")
+    if data["pill"] is None:
+        issues.append("model-pill")
+    issues.extend(nav_badge_issues(data))
+    return issues
+
+
+def workbench_static_issues(page: Any) -> list[str]:
+    return static_issues(collect_workbench_static(page))
+
+
+def collect_workbench_run(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const sess = [...document.querySelectorAll('.pt-sess')];
+            const rows = [...document.querySelectorAll('.pt-artrow')];
+            const links = rows.filter(r => r.querySelector('a[href*="/gradio_api/file="]'));
+            const frame = document.querySelector('.pt-frame');
+            const frameImg = frame ? frame.querySelector('img') : null;
+            const frameTxt = frame ? (frame.innerText || '') : '';
+            const tabs = [...document.querySelectorAll('[role="tab"]')]
+                .map(t => (t.innerText || '').trim());
+            return {
+                sessCount: sess.length,
+                sessMeta: sess.map(s => (s.querySelector('.pt-session-meta') || {}).innerText || ''),
+                artRows: rows.length, artLinks: links.length,
+                frameImg: !!frameImg,
+                frameHash: /hash|sha256|[0-9a-f]{6}/i.test(frameTxt),
+                tabs,
+            };
+        }"""
+    )
+
+
+def run_issues(data: dict[str, Any]) -> list[str]:
+    """纯判据：会话卡状态行 / 产物行+下载 / 失败帧 img+hash / 页签计数。"""
+    issues: list[str] = []
+    if data["sessCount"] < 1 or not any(
+            any(w in m for w in ("正在", "等待", "已完成", "失败", "已取消")) for m in data["sessMeta"]):
+        issues.append("session-status-line")
+    if data["artRows"] < 3 or data["artLinks"] < 3:
+        issues.append("artrow-download")
+    if not data["frameImg"] or not data["frameHash"]:
+        issues.append("frame-img-hash")
+    if not any(t.startswith("产物") and any(ch.isdigit() for ch in t) for t in data["tabs"]) \
+            or not any(t.startswith("差异") and any(ch.isdigit() for ch in t) for t in data["tabs"]):
+        issues.append("tab-counts")
+    return issues
+
+
+def workbench_run_issues(page: Any) -> list[str]:
+    return run_issues(collect_workbench_run(page))
+
+
+def collect_tool_cards(page: Any) -> dict[str, Any]:
+    """聊天高层工具卡：五标题 / step 明细折叠 / mono 证据 chip / 缺陷卡 / 会话头。"""
+    return page.locator(CHAT_LOG).evaluate(
+        """root => {
+            const cards = [...root.querySelectorAll('.pt-toolcard .pt-tool')];
+            const folds = [...root.querySelectorAll('.pt-toolcard details.pt-fold')];
+            const stepFold = root.querySelector('.pt-toolcard details.pt-fold-steps');
+            const mono = [...root.querySelectorAll('.pt-toolcard .pt-tool-detail code')]
+                .map(c => c.textContent || '');
+            const userRow = root.querySelector('.message-row.user-row');
+            const botHead = root.querySelector('.pt-toolcard .pt-msg-head');
+            return {
+                cardCount: cards.length,
+                titles: cards.map(c => (c.querySelector('summary strong') || {}).textContent || ''),
+                foldCount: folds.length,
+                foldOpen: folds.some(f => f.open),
+                stepsFoldText: stepFold ? (stepFold.textContent || '') : '',
+                mono,
+                finding: !!root.querySelector('.pt-finding'),
+                intro: !!root.querySelector('.pt-session-intro'),
+                introChips: [...root.querySelectorAll('.pt-session-intro .pt-chip')]
+                    .map(c => (c.textContent || '').trim()),
+                userRight: userRow ? getComputedStyle(userRow).justifyContent : null,
+                botHead: botHead ? (botHead.textContent || '') : null,
+            };
+        }"""
+    )
+
+
+def tool_card_issues(data: dict[str, Any]) -> list[str]:
+    """纯判据：五张工具卡标题齐套、step 明细默认折叠且内容真实、mono 证据 chip。"""
+    issues: list[str] = []
+    want = ["载入游戏包", "复现失败路径", "核验源码与行为证据", "生成最小修复补丁", "执行回归 seed"]
+    if data["cardCount"] < 5 or not all(
+            any(w in t for t in data["titles"]) for w in want):
+        issues.append("toolcard-titles")
+    if data["foldCount"] < 1 or data["foldOpen"]:
+        issues.append("step-fold-collapsed")
+    if "第 1 步" not in data["stepsFoldText"]:
+        issues.append("step-fold-content")
+    if not any("files=" in m for m in data["mono"]) \
+            or not any("sha256=" in m for m in data["mono"]):
+        issues.append("toolcard-mono")
+    return issues
+
+
+def diff_pair_expected(records: list[Any]) -> int:
+    """同游戏相邻可对比运行对数（按时间排序后 game[i]==game[i-1] 的个数）。"""
+    ordered = sorted(records, key=lambda r: r.started_at)
+    return sum(1 for i in range(1, len(ordered))
+               if ordered[i].game == ordered[i - 1].game)
+
+
+def collect_nav_badges(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const counts = [...document.querySelectorAll('.pt-navcount')]
+                .map(e => (e.textContent || '').trim());
+            const after = sel => {
+                const el = document.querySelector(sel);
+                return el ? getComputedStyle(el, '::after').content : null;
+            };
+            const before = sel => {
+                const el = document.querySelector(sel);
+                return el ? getComputedStyle(el, '::before').content : null;
+            };
+            return {
+                counts,
+                kbdNew: after('.pt-new'),
+                kbdSearch: after('#pt-search'),
+                navIcon: before('.pt-navbtn'),
+            };
+        }"""
+    )
+
+
+def nav_badge_issues(data: dict[str, Any]) -> list[str]:
+    issues: list[str] = []
+    if len(data["counts"]) < 2 or not all(
+            any(ch.isdigit() for ch in c) for c in data["counts"]):
+        issues.append("nav-counts")
+    if "⌘N" not in (data["kbdNew"] or "") or "⌘K" not in (data["kbdSearch"] or ""):
+        issues.append("nav-kbd")
+    if not data["navIcon"] or data["navIcon"] in ("none", "normal", ""):
+        issues.append("nav-icons")
+    return issues
+
+
+def approval_card_issues(page: Any) -> list[str]:
+    """审批卡进对话流：三按钮 查看差异/拒绝/批准并应用。"""
+    # 用 textContent（不依赖可见性），并等卡片真正展开，避免审批态传播竞态。
+    page.locator(".pt-approval").wait_for(state="visible", timeout=15_000)
+    names = page.evaluate(
+        """() => [...document.querySelectorAll('.pt-approval button')]
+                .map(b => (b.textContent || '').trim())"""
+    )
+    want = {"查看差异", "拒绝", "批准并应用"}
+    return [] if want.issubset(set(names)) else ["approval-card-buttons"]
 
 
 def run_sequence(
@@ -345,9 +555,25 @@ def run_sequence(
         wait_chat_reports(page, 1)
         scan = chat_text(page)
         page.screenshot(path=str(OUT / f"{name}-1-scan.png"), full_page=True)
+        cards = collect_tool_cards(page)
+        card_found = tool_card_issues(cards)
+        check(f"{name} 聊天工具卡五标题齐套且 step 明细默认折叠", not card_found,
+              ",".join(card_found) or json.dumps(cards, ensure_ascii=False)[:300])
+        if not any(r["label"] == "负控：工具卡缺标题/明细展开必判红" for r in RESULTS):
+            planted_cards = dict(cards, titles=[], foldOpen=True, stepsFoldText="", mono=[])
+            check("负控：工具卡缺标题/明细展开必判红",
+                  {"toolcard-titles", "step-fold-collapsed", "step-fold-content",
+                   "toolcard-mono"} <= set(tool_card_issues(planted_cards)),
+                  repr(tool_card_issues(planted_cards)))
+            check("会话头 chips 真实且用户气泡右对齐/assistant 头 PlayTest",
+                  cards["intro"] and len(cards["introChips"]) >= 3
+                  and cards["userRight"] == "flex-end"
+                  and "PlayTest" in (cards["botHead"] or ""),
+                  json.dumps({k: cards[k] for k in
+                              ("intro", "introChips", "userRight", "botHead")}, ensure_ascii=False))
 
         open_tab(page, "产物")
-        pack_link = page.locator('a[href*="/gradio_api/file="][href$=".json"]').first
+        pack_link = page.locator('a[href*="/gradio_api/file="][href*="/packs/"][href$=".json"]').first
         pack_link.wait_for(state="visible", timeout=20_000)
         href = pack_link.evaluate("link => link.href")
         check(f"{name} 复现包种子与左栏一致", f"-{seed}-" in href, href)
@@ -374,7 +600,9 @@ def run_sequence(
             approval = wait_body(page, ("补丁待审批", "运行出错"))
             if "运行出错" in approval or "first-attempt-no-fix" not in approval:
                 raise AssertionError(f"首次审批未绑定无效补丁：{approval[-800:]}")
-            page.get_by_role("button", name="批准补丁", exact=True).click()
+            check("P1 审批卡在对话流且三按钮齐套", not approval_card_issues(page),
+                  repr(approval_card_issues(page)))
+            page.get_by_role("button", name="批准并应用", exact=True).click()
             first_fix = wait_body(page, ("修复结果：", "运行出错"), timeout_s=360)
             check("P1 首次无效补丁如实保持红转绿失败",
                   "修复结果：仍然红" in first_fix and "修复结果：红转绿" not in first_fix,
@@ -390,7 +618,7 @@ def run_sequence(
             approval = wait_body(page, ("第 2 次补丁待审批", "运行出错"))
             if "运行出错" in approval or second_patch not in approval:
                 raise AssertionError(f"第二次审批未绑定修复补丁：{approval[-800:]}")
-            page.get_by_role("button", name="批准补丁", exact=True).click()
+            page.get_by_role("button", name="批准并应用", exact=True).click()
             fix = wait_body_all(
                 page,
                 ("第 1 次执行反馈", "第 2 次修复结果",
@@ -404,8 +632,20 @@ def run_sequence(
         else:
             page.get_by_role("button", name="修复", exact=True).click()
             wait_body(page, ("补丁待审批", "运行出错"))
-            page.get_by_role("button", name="批准补丁", exact=True).click()
+            check(f"{name} 审批卡在对话流且三按钮齐套", not approval_card_issues(page),
+                  repr(approval_card_issues(page)))
+            page.get_by_role("button", name="批准并应用", exact=True).click()
             fix = wait_body(page, ("修复结果：", "运行出错"), timeout_s=360)
+        open_tab(page, "产物")
+        run_data = collect_workbench_run(page)
+        run_found = run_issues(run_data)
+        check(f"{name} 会话卡/产物行下载/失败帧/页签计数", not run_found,
+              ",".join(run_found) or json.dumps(run_data, ensure_ascii=False)[:300])
+        planted_run = dict(run_data, artRows=1, artLinks=1, frameImg=False, sessMeta=[])
+        check("负控：缺产物下载/失败帧/会话状态行必判红",
+              {"artrow-download", "frame-img-hash", "session-status-line"}
+              <= set(run_issues(planted_run)),
+              repr(run_issues(planted_run)))
         open_tab(page, "运行")
         verdict_panel = page.locator(".rail-right .panel").filter(has_text="本局结论").first
         if "修复结果：红转绿" in fix:
@@ -442,6 +682,18 @@ def main() -> int:
     sequences: list[dict[str, str]] = []
     all_errors: list[dict[str, str]] = []
     try:
+        from types import SimpleNamespace
+        planted_runs = [SimpleNamespace(game=g, started_at=f"2026-01-01T00:00:{i:02d}")
+                        for i, g in enumerate(["a", "a", "b", "a", "b", "b"])]
+        pair_fn = getattr(ui, "_diff_pair_count", None)
+        check("差异计数==同游戏相邻可对比运行对数（纯判据）",
+              pair_fn is not None and pair_fn(planted_runs) == diff_pair_expected(planted_runs) == 2,
+              str(pair_fn(planted_runs) if pair_fn else None))
+        check("负控：C(n,2) 全组合对交错历史必判红",
+              pair_fn is not None
+              and pair_fn(planted_runs) != len(planted_runs) * (len(planted_runs) - 1) // 2
+              and pair_fn([]) == 0 and pair_fn(planted_runs[:1]) == 0,
+              str(pair_fn(planted_runs) if pair_fn else None))
         from playtest.env import resolve_browser
 
         with sync_playwright() as playwright:
@@ -468,7 +720,7 @@ def main() -> int:
                     except AssertionError:
                         # 冷启动的第二个浏览器偶尔丢掉第一次 keypress；用显式按钮重试一次。
                         chat.fill("分析当前游戏")
-                        page.get_by_role("button", name="开始分析", exact=True).click()
+                        page.get_by_role("button", name="发送", exact=True).click()
                         wait_chat_reports(page, 1, timeout_s=120)
                     failed = body_text(page)
                     page.screenshot(path=str(OUT / "90-no-chromium.png"), full_page=True)
@@ -499,7 +751,7 @@ def main() -> int:
                     check(
                         "首屏单一入口与结果动作",
                         all(landing.get_by_role("button", name=name, exact=True).count() == 1
-                            for name in ("开始分析", "复现", "修复"))
+                            for name in ("发送", "复现", "修复"))
                         and landing.get_by_role("button", name="① 开始试玩", exact=True).count() == 0,
                     )
                     check(
@@ -508,7 +760,7 @@ def main() -> int:
                     )
                     check(
                         "首屏含单一分析入口",
-                        "开始分析" in landing_text and "分析的游戏" in landing_text,
+                        "发送" in landing_text and "分析的游戏" in landing_text,
                     )
                     check(
                         "agent 壳：侧栏导航/会话与顶栏动作",
@@ -521,6 +773,29 @@ def main() -> int:
                         all(landing.get_by_role("tab", name=n).count() == 1
                             for n in ("运行", "产物", "差异")),
                     )
+                    static_data = collect_workbench_static(landing)
+                    static_data.update(collect_nav_badges(landing))
+                    static_found = static_issues(static_data)
+                    check("工作台原型齐套：composer/三tile/六步/进度/沙箱/模型pill/设置",
+                          not static_found, ",".join(static_found))
+                    planted_static = dict(static_data, chips=[], stepCount=5,
+                                          sandboxLine=False, metrics=[], counts=[],
+                                          kbdNew="none")
+                    check("负控：缺 chips/六步/沙箱诚实文案/三tile 必判红",
+                          {"composer-chips", "steps-six", "sandbox-honest",
+                           "metrics-3tile", "nav-counts", "nav-kbd"} <= set(static_issues(planted_static)),
+                          repr(static_issues(planted_static)))
+                    landing.locator("#pt-appearance").select_option("dark")
+                    landing.wait_for_timeout(500)
+                    dark_state = landing.evaluate(
+                        "()=>({theme:document.documentElement.dataset.ptTheme,"
+                        "bg:getComputedStyle(document.documentElement).getPropertyValue('--pt-bg').trim()})")
+                    check("深色外观生效（data-pt-theme 与色板变量）",
+                          dark_state["theme"] == "dark" and dark_state["bg"] == "#0f1115",
+                          json.dumps(dark_state))
+                    landing.screenshot(path=str(OUT / "00-landing-dark.png"), full_page=False)
+                    landing.locator("#pt-appearance").select_option("light")
+                    landing.wait_for_timeout(400)
                     layout = landing.evaluate(
                         "()=>({game:document.querySelectorAll('[aria-label=\"分析的游戏\"]').length,"
                         "legacy:(document.body.innerText||'').includes('夹具游戏'),"
@@ -658,7 +933,7 @@ def main() -> int:
                     mob = browser.new_page(viewport={"width": 375, "height": 700})
                     attach_error_recorder(mob, all_errors)
                     mob.goto(url, wait_until="domcontentloaded", timeout=90_000)
-                    mob.get_by_role("button", name="开始分析", exact=True).wait_for(
+                    mob.get_by_role("button", name="发送", exact=True).wait_for(
                         state="visible", timeout=60_000)
                     mob.wait_for_timeout(1200)
                     mw = mob.evaluate(
@@ -733,7 +1008,7 @@ def main() -> int:
                     pr = browser.new_page(viewport={"width": 1280, "height": 900})
                     attach_error_recorder(pr, all_errors)
                     pr.goto(url, wait_until="domcontentloaded", timeout=90_000)
-                    pr.get_by_role("button", name="开始分析", exact=True).wait_for(
+                    pr.get_by_role("button", name="发送", exact=True).wait_for(
                         state="visible", timeout=60_000)
                     pr.wait_for_timeout(800)
                     pr.emulate_media(media="print")
@@ -744,7 +1019,7 @@ def main() -> int:
                         "return {bg:getComputedStyle(q('.gradio-container')).backgroundColor,"
                         "rail:d(q('.rail')),tabs:d(q('.pt-inspector-tabs')),"
                         "acc:d(q('.accordion,[class*=accordion]')),composer:d(q('#chat-input')),"
-                        "send:qa('button').filter(e=>(e.innerText||'').trim()==='开始分析').map(d)};}")
+                        "send:qa('button').filter(e=>(e.innerText||'').trim()==='发送').map(d)};}")
                     pr.screenshot(path=str(OUT / "07-print.png"), full_page=True)
                     check("打印面容器浅色且交互区隐藏",
                           pm["bg"] == "rgb(255, 255, 255)" and pm["rail"] == "none"
@@ -768,27 +1043,47 @@ def main() -> int:
                           and all(x == "none" for x in pe["padded"])
                           and pe["h3"] == "rgb(17, 17, 17)" and pe["kept"] and pe["h3_visible"],
                           json.dumps(pe))
+                    # A：深色模式下打印必须回浅色 token（:root[data-pt-theme=dark] 重置）。
+                    pr.emulate_media(media="screen")
+                    pr.wait_for_timeout(200)
+                    pr.locator("#pt-appearance").select_option("dark")
+                    pr.wait_for_timeout(400)
+                    pr.emulate_media(media="print")
+                    pr.wait_for_timeout(300)
+                    pd = pr.evaluate(
+                        "()=>{const s=getComputedStyle(document.documentElement);"
+                        "return {bg:s.getPropertyValue('--pt-bg').trim(),"
+                        "text:s.getPropertyValue('--pt-text').trim(),"
+                        "scheme:s.colorScheme,"
+                        "container:getComputedStyle(document.querySelector('.gradio-container')).backgroundColor};}")
+                    check("打印态深色 token 重置为浅色",
+                          pd["bg"] == "#fff" and pd["text"] == "#111"
+                          and "light" in (pd["scheme"] or "")
+                          and pd["container"] == "rgb(255, 255, 255)", json.dumps(pd))
+                    pr.emulate_media(media="screen")
+                    pr.locator("#pt-appearance").select_option("light")
+                    pr.wait_for_timeout(400)
                     pr.emulate_media(media="screen")
                     pr.wait_for_timeout(300)
-                    pr.get_by_role("button", name="开始分析", exact=True).focus()
+                    pr.get_by_role("button", name="发送", exact=True).focus()
                     pr.wait_for_timeout(700)
                     fm = pr.evaluate(
                         "()=>{const a=document.activeElement,s=getComputedStyle(a);"
                         "return {tag:a.tagName,outline:s.outlineWidth+' '+s.outlineStyle+' '+s.outlineColor,"
                         "scheme:getComputedStyle(document.documentElement).colorScheme};}")
-                    check("键盘焦点环 2px 香槟",
-                          fm["outline"] == "2px solid rgb(138, 106, 47)", json.dumps(fm))
+                    check("键盘焦点环 2px 靛蓝",
+                          fm["outline"] == "2px solid rgb(91, 91, 214)", json.dumps(fm))
                     check("color-scheme 为 light", "light" in (fm["scheme"] or ""), json.dumps(fm))
                     pr.close()
 
                     st = browser.new_page(viewport={"width": 1280, "height": 900})
                     attach_error_recorder(st, all_errors)
                     st.goto(url, wait_until="domcontentloaded", timeout=90_000)
-                    st.get_by_role("button", name="开始分析", exact=True).wait_for(
+                    st.get_by_role("button", name="发送", exact=True).wait_for(
                         state="visible", timeout=60_000)
                     neg = browser.new_page(viewport={"width": 1280, "height": 900})
                     neg.goto(url, wait_until="domcontentloaded", timeout=90_000)
-                    neg.get_by_role("button", name="开始分析", exact=True).wait_for(
+                    neg.get_by_role("button", name="发送", exact=True).wait_for(
                         state="visible", timeout=60_000)
                     neg.evaluate("""() => {
                         const planted = document.createElement('div');
@@ -837,11 +1132,11 @@ def main() -> int:
                     early_deadline = time.monotonic() + 30
                     early_text = chat_text(st)
                     while time.monotonic() < early_deadline and not (
-                            "第 1 步" in early_text or "浏览器已启动" in early_text):
+                            "载入游戏包" in early_text or "浏览器已启动" in early_text):
                         st.wait_for_timeout(250)
                         early_text = chat_text(st)
-                    check("对话流先出现过程消息",
-                          "第 1 步" in early_text or "浏览器已启动" in early_text,
+                    check("对话流先出现过程工具卡",
+                          "载入游戏包" in early_text or "浏览器已启动" in early_text,
                           early_text[:200])
                     try:
                         wait_chat_reports(st, 1)
@@ -856,7 +1151,7 @@ def main() -> int:
                           and first_metrics["distance_to_bottom"] <= 2,
                           json.dumps(first_metrics, ensure_ascii=False))
                     st.get_by_label("或游戏 URL", exact=True).fill("https://example.com/stale.html")
-                    chat_input = st.get_by_placeholder("输入“分析当前游戏”，或粘贴游戏 URL 后回车…")
+                    chat_input = st.get_by_placeholder(COMPOSER_PLACEHOLDER)
                     chat_input.fill("分析当前游戏")
                     chat_input.press("Enter")
                     st.wait_for_timeout(1000)
@@ -924,6 +1219,31 @@ def main() -> int:
 
                     page = open_page(browser, url, all_errors)
                     try:
+                        # 页签计数由 demo.load→refresh_runs 水合，等真值到位再读。
+                        page.wait_for_function(
+                            "() => [...document.querySelectorAll('[role=\"tab\"]')]"
+                            ".some(t => /差异\\s*\\d/.test(t.innerText || ''))",
+                            timeout=30_000)
+                        tab_texts = page.evaluate(
+                            "()=>[...document.querySelectorAll('[role=\"tab\"]')]"
+                            ".map(t=>(t.innerText||'').trim())")
+                        diff_label = next((t for t in tab_texts if t.startswith("差异")), "")
+                        diff_n = int("".join(ch for ch in diff_label if ch.isdigit()) or "-1")
+                        expected_pairs = diff_pair_expected(ui._RUN_STORE.list(20))
+                        check("差异页签计数==同游戏相邻可对比运行对数",
+                              diff_n == expected_pairs,
+                              f"label={diff_label} expected={expected_pairs}")
+                        nav = collect_nav_badges(page)
+                        runs_expected = len(ui._run_choices())
+                        review_fn = getattr(ui, "_pending_review_count", None)
+                        review_expected = review_fn(ui._RUN_STORE.list(20)) if review_fn else -1
+                        nav_nums = [int("".join(c for c in t if c.isdigit()) or "-1")
+                                    for t in nav["counts"]]
+                        check("侧栏运行历史/修复审查计数==真实台账",
+                              len(nav_nums) >= 2 and nav_nums[0] == runs_expected
+                              and nav_nums[1] == review_expected,
+                              json.dumps({"nav": nav_nums, "runs": runs_expected,
+                                          "review": review_expected}, ensure_ascii=False))
                         open_tab(page, "差异")
                         select_a = page.locator('input[aria-label="对比 A"]')
                         select_b = page.locator('input[aria-label="对比 B"]')
@@ -959,7 +1279,7 @@ def main() -> int:
                         report_downloads = []
                         for filename, marker in (("report.md", "# PlayTest 运行报告"),
                                                  ("report.json", "playtest/run-export/1")):
-                            link = page.locator(f'a[href*="/gradio_api/file="][href$="{filename}"]')
+                            link = page.locator(f'a[href*="/gradio_api/file="][href$="{filename}"]').first
                             link.wait_for(state="visible", timeout=20_000)
                             response = page.request.get(link.evaluate("anchor => anchor.href"))
                             body = response.text() if response.ok else ""

@@ -28,7 +28,7 @@ import json
 import pathlib
 import shutil
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .agent import CuriosityPolicy, diagnose_outcome, run_episode
 from .env import BrowserEnv
@@ -226,16 +226,23 @@ def rerun_defect(url: str, pack: dict[str, Any], horizon: int = 12) -> dict[str,
         return {"status": "inconclusive", "reason": "execution_error", "defect": None}
 
 
-def regression(staged_url: str, seeds: list[int], max_steps: int = 40) -> dict[str, Any]:
+def regression(staged_url: str, seeds: list[int], max_steps: int = 40,
+               progress: Callable[[dict], None] | None = None) -> dict[str, Any]:
     """打完补丁后跑其余种子：不许引入新缺陷。"""
     kinds: dict[str, int] = {}
     errors = 0
-    for s in seeds:
+    total = len(seeds)
+    for i, s in enumerate(seeds, 1):
+        if progress is not None:
+            progress({"type": "regression", "done": i - 1, "total": total, "seed": s})
         r = run_episode(staged_url, s, CuriosityPolicy(s), max_steps=max_steps)
         if r.error:
             errors += 1
         if r.defect:
             kinds[r.defect["kind"]] = kinds.get(r.defect["kind"], 0) + 1
+        if progress is not None:
+            progress({"type": "regression", "done": i, "total": total, "seed": s,
+                      "defect": (r.defect or {}).get("kind"), "error": bool(r.error)})
     return {"seeds": len(seeds), "defects": kinds, "errors": errors}
 
 
@@ -265,6 +272,7 @@ def _fix_once(
     regression_seeds: list[int] | None = None,
     expected_source_digest: str | None = None,
     feedback: dict[str, Any] | None = None,
+    progress: Callable[[dict], None] | None = None,
 ) -> FixResult:
     game_dir = game_dir.resolve()
     staged = workdir / "staged"
@@ -307,7 +315,8 @@ def _fix_once(
     after = outcome.get("defect")
     defect_check = outcome["status"]
     defect_check_reason = str(outcome.get("reason") or "")
-    reg = regression(patched_url, regression_seeds or [pack["initial_state"]["seed"] + i for i in range(1, 6)])
+    reg = regression(patched_url, regression_seeds or [pack["initial_state"]["seed"] + i for i in range(1, 6)],
+                     progress=progress)
 
     ok, why = fix_verdict(after, reg, defect_check, defect_check_reason)
     notes = list(why)
@@ -374,6 +383,7 @@ def fix(
     expected_source_digest: str | None = None,
     max_revisions: int = 0,
     feedback: dict[str, Any] | None = None,
+    progress: Callable[[dict], None] | None = None,
 ) -> FixResult:
     if max_revisions < 0:
         raise ValueError("max_revisions must be non-negative")
@@ -391,6 +401,7 @@ def fix(
                 regression_seeds=regression_seeds,
                 expected_source_digest=expected_source_digest,
                 feedback=next_feedback,
+                progress=progress,
             )
             last_error = None
         except PatchRejected as exc:

@@ -40,7 +40,7 @@ def resolve_server_name(server_name: str | None = None) -> str:
 def create_app(server_name: str | None = None, server_port: int = 7860) -> FastAPI:
     server_name = resolve_server_name(server_name)
     os.environ.setdefault("GRADIO_TEMP_DIR", str(WORK / "incoming"))
-    roots = (GAMES_DIR, WORK / "packs", WORK / "exports")
+    roots = (GAMES_DIR, WORK / "packs", WORK / "exports", WORK / "frames")
     application = FastAPI()
 
     @application.get("/healthz")

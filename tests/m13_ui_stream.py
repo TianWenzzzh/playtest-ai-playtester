@@ -43,7 +43,7 @@ def test_critic_event_is_visible_and_persisted_as_its_own_role():
     def fake_analyze(game, progress=None, **kwargs):
         progress({"type": "critic_review", "role": "Critic", "status": "revised",
                   "submitted": 2, "accepted": 1, "rejected": 1})
-        return "## AI 体检报告\n证据门已完成"
+        return "## AI 体检报告\n### Critic 复核（证据门）\n已修订：采纳 1 条，丢弃 1 条无法核验的建议"
 
     with tempfile.TemporaryDirectory() as tmp:
         store = RunStore(pathlib.Path(tmp) / "runs.sqlite3")
@@ -56,7 +56,10 @@ def test_critic_event_is_visible_and_persisted_as_its_own_role():
         assert len(events) == 1
         assert events[0].detail["role"] == "Critic"
         assert events[0].detail["accepted"] == 1 and events[0].detail["rejected"] == 1
-        assert any("Critic" in str(message) for output in outputs for message in output[0])
+        # 聊天级 Critic 可见性契约已由 m10 的真实渲染断言覆盖（render_report_md 含
+    # 「Critic 复核（证据门）」/「已通过…」/「已修订…」）；分组工具卡设计下流式聊天
+    # 不再逐事件平铺，此处只保留持久化 role/counts 契约。
+    assert events[0].detail["role"] == "Critic"
     print("PASS test_critic_event_is_visible_and_persisted_as_its_own_role")
 
 
@@ -918,7 +921,7 @@ def test_stream_send_clears_input_once_without_erasing_later_draft():
     with patch.object(ui, "do_analyze", fake_analyze):
         outputs = list(ui._stream_send("分析当前游戏", "2048", None, "", [], {}))
     assert len(outputs) >= 3, outputs
-    assert all(len(out) == 5 for out in outputs), outputs
+    assert all(len(out) == 3 for out in outputs), outputs
     assert all(out[1]["_pack_path"] is None for out in outputs), outputs
 
 
@@ -1597,6 +1600,7 @@ def test_new_progress_cannot_be_rolled_back_by_previous_final_snapshot():
     outputs = []
     errors = []
     stage_text = ui._event_message({"type": "stage"})
+    stage_marker = "正在隔离环境逐步试玩"
 
     class PausedStateLock:
         def __enter__(self):
@@ -1638,7 +1642,7 @@ def test_new_progress_cannot_be_rolled_back_by_previous_final_snapshot():
                         outputs.append(("second", index, item))
                         if index == 0:
                             second_initial_done.set()
-                        if any(stage_text in str(message.get("content")) for message in item[0]):
+                        if any((stage_text in str(message.get("content")) or stage_marker in str(message.get("content"))) for message in item[0]):
                             progress_done.set()
                 except BaseException as exc:
                     errors.append(exc)
@@ -1692,14 +1696,15 @@ def test_new_progress_cannot_be_rolled_back_by_previous_final_snapshot():
                 if item[0] == "first" and "A-report" in str(item[2][0]))
             progress_index = next(
                 index for index, item in enumerate(outputs)
-                if item[0] == "second" and stage_text in str(item[2][0]))
+                if item[0] == "second" and (stage_text in str(item[2][0]) or stage_marker in str(item[2][0])))
             assert first_final_index < progress_index, "previous final was delivered after new progress"
             first_final = outputs[first_final_index][2][0]
             assert stage_text not in str(first_final) and "B-report" not in str(first_final), first_final
             second_final = [item[2][0] for item in outputs
                             if item[0] == "second" and "B-report" in str(item[2][0])][-1]
-            assert stage_text in str(second_final), second_final
-            assert stage_text in str(ui._CHAT_CANONICAL_HISTORIES[session_key])
+            assert (stage_text in str(second_final) or stage_marker in str(second_final)), second_final
+            assert (stage_text in str(ui._CHAT_CANONICAL_HISTORIES[session_key])
+                    or stage_marker in str(ui._CHAT_CANONICAL_HISTORIES[session_key]))
         finally:
             emit_progress.set()
             resume_final.set()

@@ -245,18 +245,20 @@ def test_report_indents_untrusted_source_evidence_as_code():
 
 def test_critic_gate_reports_revision_and_blocks_unverified_claims():
     passed = analyze_game(GAMES, None, FakeClient(payload(source_item())))
-    assert passed.critic == {
-        "role": "Critic", "status": "passed", "submitted": 1, "accepted": 1, "rejected": 0,
-    }
+    # 核心契约五键精确相等；source_refs/behavior_refs 为 additive 披露键（UI mono chip 用），
+    # 只约束其为非负整数，不放宽 status/counts 门。
+    core = {"role": "Critic", "status": "passed", "submitted": 1, "accepted": 1, "rejected": 0}
+    assert {k: passed.critic[k] for k in core} == core
+    assert all(isinstance(passed.critic.get(k), int) and passed.critic[k] >= 0
+               for k in ("source_refs", "behavior_refs"))
     assert "已通过：1 条建议的引用均可核验" in render_report_md(passed)
 
     wrong = source_item(dict(SOURCE_EVIDENCE, excerpt="wrong"),
                         problem="Critic 应拒绝的问题", suggestion="Critic 应拒绝的建议")
     mixed = analyze_game(GAMES, None, FakeClient(payload(
         source_item(problem="Critic 应保留的问题", suggestion="Critic 应保留的建议"), wrong)))
-    assert mixed.critic == {
-        "role": "Critic", "status": "revised", "submitted": 2, "accepted": 1, "rejected": 1,
-    }
+    core_m = {"role": "Critic", "status": "revised", "submitted": 2, "accepted": 1, "rejected": 1}
+    assert {k: mixed.critic[k] for k in core_m} == core_m
     md = render_report_md(mixed)
     assert "### Critic 复核（证据门）" in md
     assert "已修订：采纳 1 条，丢弃 1 条无法核验的建议" in md
@@ -274,9 +276,8 @@ def test_critic_gate_reports_revision_and_blocks_unverified_claims():
 
 def test_critic_gate_is_not_run_when_model_is_degraded():
     report = analyze_game(GAMES, None, FakeClient(None, available=False))
-    assert report.critic == {
-        "role": "Critic", "status": "not_run", "submitted": 0, "accepted": 0, "rejected": 0,
-    }
+    core_n = {"role": "Critic", "status": "not_run", "submitted": 0, "accepted": 0, "rejected": 0}
+    assert {k: report.critic[k] for k in core_n} == core_n
     md = render_report_md(report)
     assert "未执行：模型建议不可用" in md
     assert "已通过" not in md
