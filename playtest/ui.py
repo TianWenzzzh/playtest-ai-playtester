@@ -1443,8 +1443,12 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
   .panel code,.prose code{background:#f2f2f2!important;color:#000!important;}
   .prose th{background:#eee!important;color:#333!important;}
 }
-.pt-topactions{position:absolute;top:10px;right:16px;display:flex;gap:8px;z-index:5;}
-.pt-topbtn button{padding:6px 12px!important;font-size:12px!important;border-radius:7px!important;}
+.pt-topactions{position:fixed;top:10px;right:16px;display:flex!important;flex-direction:row!important;
+  align-items:center;gap:8px;z-index:5;width:auto!important;}
+.pt-topactions > *{width:auto!important;flex:0 0 auto!important;}
+.pt-topactions .block{width:auto!important;margin:0!important;}
+.pt-topbtn button{padding:6px 14px!important;font-size:12px!important;border-radius:7px!important;width:auto!important;min-width:70px!important;}
+.pt-topbar{padding-right:210px!important;}
 .pt-sidebar{background:var(--pt-surface2)!important;border-right:1px solid var(--pt-border)!important;}
 .pt-new{width:100%!important;margin-bottom:8px!important;}
 .pt-new button{width:100%!important;}
@@ -1472,6 +1476,45 @@ a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,
 .gradio-container button:focus-visible,.gradio-container .chat-send:focus-visible,
 .gradio-container .chat-send button:focus-visible,.gradio-container button.primary:focus-visible{
   outline:2px solid var(--pt-accent)!important;outline-offset:2px!important;}
+@media (max-width:1023px){
+  .pt-topbar{padding-right:0!important;}
+  .pt-topbar .pt-sub,.pt-topbar .pt-status{display:none!important;}
+  .pt-topactions{position:static!important;width:100%!important;justify-content:flex-end!important;
+    margin:0 0 8px 0!important;}
+}
+/* 原型级卡片 / 指标瓦片 / LIVE 事件流 / 步骤条 / 产物列表 */
+.chat-core .message-row.bot-row .message{background:var(--pt-surface)!important;
+  border:1px solid var(--pt-border)!important;border-radius:10px!important;
+  box-shadow:0 2px 8px rgba(20,22,30,.06)!important;padding:12px 14px!important;}
+.chat-core .message-row.bot-row .message code{background:var(--pt-surface2)!important;
+  border:1px solid var(--pt-border)!important;border-radius:5px!important;padding:1px 6px!important;
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace!important;font-size:12px!important;}
+.chat-core .message-row.bot-row .message pre{background:var(--pt-surface2)!important;
+  border:1px solid var(--pt-border)!important;border-radius:7px!important;padding:8px 10px!important;}
+.pt-metrics{display:flex;gap:8px;margin:0 0 10px 0;}
+.pt-metric{flex:1;background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
+  border-radius:8px!important;padding:8px 10px!important;text-align:left!important;}
+.pt-metric b{display:block;font-size:18px!important;color:var(--pt-text)!important;line-height:1.2!important;}
+.pt-metric span{font-size:var(--fs-caption)!important;color:var(--pt-muted)!important;}
+.pt-live{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;
+  border-radius:8px!important;padding:8px 10px!important;margin-top:10px!important;}
+.pt-live h4{margin:0 0 6px 0!important;font-size:12px!important;color:var(--pt-text)!important;}
+.pt-live-badge{background:var(--pt-red,#b42318)!important;color:#fff!important;border-radius:4px!important;
+  font-size:var(--fs-caption)!important;padding:1px 5px!important;margin-left:6px!important;}
+.pt-live-row{display:flex;gap:8px;font-family:ui-monospace,'Cascadia Code',Consolas,monospace!important;
+  font-size:var(--fs-caption)!important;color:var(--pt-muted)!important;padding:2px 0!important;}
+.pt-live-t{color:var(--pt-faint,#9a9daa)!important;flex:0 0 auto;}
+.pt-live-l{flex:0 0 34px;font-weight:700!important;}
+.pt-live-info{color:var(--pt-blue,#175cd3)!important;}
+.pt-live-pass{color:var(--pt-green,#16794a)!important;}
+.pt-live-warn{color:var(--pt-amber,#9a5b00)!important;}
+.pt-sessions .pt-session{cursor:default;}
+#pt-search{margin-bottom:8px!important;}
+#pt-search textarea,.pt-sidebar input{background:var(--pt-surface)!important;
+  border:1px solid var(--pt-border)!important;border-radius:7px!important;font-size:var(--fs-secondary)!important;}
+.pt-inspector .file-preview{border:1px solid var(--pt-border)!important;border-radius:8px!important;
+  background:var(--pt-surface)!important;margin-bottom:6px!important;}
+.pt-inspector .panel:has(.pt-approval-pending){border-color:var(--pt-amber,#9a5b00)!important;}
 """
 
 _MOBILE_HEAD = """<style>
@@ -1964,6 +2007,41 @@ def _timeline_html(record) -> str:
     )
 
 
+def _metrics_html(record) -> str:
+    if record is None:
+        return "<div class='pt-metrics'><div class='pt-metric'><b>—</b><span>步数</span></div>" \
+               "<div class='pt-metric'><b>—</b><span>状态</span></div>" \
+               "<div class='pt-metric'><b>—</b><span>缺陷</span></div></div>"
+    ep = next((e.detail for e in reversed(record.events) if e.kind == "episode_done"), {})
+    defects = sum(1 for e in record.events if e.kind == "defect")
+    errors = sum(1 for e in record.events if e.kind == "error")
+    return (
+        "<div class='pt-metrics'>"
+        f"<div class='pt-metric'><b>{int(ep.get('steps', 0))}</b><span>步数</span></div>"
+        f"<div class='pt-metric'><b>{int(ep.get('distinct_states', 0))}</b><span>状态</span></div>"
+        f"<div class='pt-metric'><b>{defects}</b><span>缺陷</span></div>"
+        f"<div class='pt-metric'><b>{errors}</b><span>错误</span></div></div>"
+    )
+
+
+def _live_log_html(record) -> str:
+    if record is None:
+        return "<div class='pt-live'><h4>实时事件 <span class='pt-live-badge'>LIVE</span></h4>" \
+               "<p class='muted'>暂无事件。</p></div>"
+    rows = []
+    for event in record.events[-8:]:
+        level = {"defect": "WARN", "error": "WARN"}.get(event.kind, "INFO")
+        if event.kind in ("episode_done", "report_done"):
+            level = "PASS"
+        rows.append(
+            f"<div class='pt-live-row'><span class='pt-live-t'>{html.escape(event.at[11:19])}</span>"
+            f"<span class='pt-live-l pt-live-{level.lower()}'>{level}</span>"
+            f"<span>{html.escape(event.title.replace('`', ''))}</span></div>"
+        )
+    return ("<div class='pt-live'><h4>实时事件 <span class='pt-live-badge'>LIVE</span></h4>"
+            + "".join(rows) + "</div>")
+
+
 def _comparison_html(a, b) -> str:
     if a is None or b is None:
         return "<div class='panel'><p>请选择两次已完成的运行进行对比。</p></div>"
@@ -2379,16 +2457,22 @@ _INTEGRATE_DOC = (
 )
 
 
-def _sessions_html() -> str:
+def _sessions_html(query: str = "") -> str:
     rows = []
-    for record in _RUN_STORE.list(6):
+    q = (query or "").strip().lower()
+    for record in _RUN_STORE.list(12):
+        label = f"{record.game} {record.status}"
+        if q and q not in label.lower():
+            continue
         rows.append(
             f"<div class='pt-session'><span class='pt-dot'></span>"
             f"<div><div class='pt-session-name'>{html.escape(record.game)}</div>"
             f"<div class='pt-session-meta'>{html.escape(record.status)} · "
             f"{html.escape(record.started_at[11:19])}</div></div></div>"
         )
-    return "".join(rows) or "<div class='pt-session-meta'>暂无会话；发送一次分析后在这里查看。</div>"
+        if len(rows) >= 6:
+            break
+    return "".join(rows) or "<div class='pt-session-meta'>暂无匹配会话；发送一次分析后在这里查看。</div>"
 
 
 def _share_run(run_id: str | None) -> str:
@@ -2419,6 +2503,8 @@ def build() -> gr.Blocks:
                     nav_runs = gr.Button("运行历史", elem_classes=["pt-navbtn"])
                     nav_games = gr.Button("游戏库", elem_classes=["pt-navbtn"])
                     nav_fix = gr.Button("修复审查", elem_classes=["pt-navbtn"])
+                session_search = gr.Textbox(placeholder="搜索会话、工具或操作", show_label=False,
+                                            elem_id="pt-search")
                 gr.HTML("<div class='rail-title'>最近会话</div>")
                 sessions = gr.HTML(_sessions_html(), elem_classes=["pt-sessions"])
                 gr.HTML("<div class='rail-title'>分析上下文</div>")
@@ -2463,6 +2549,8 @@ def build() -> gr.Blocks:
                         verdict = gr.Markdown("", elem_classes=["panel"])
                         run_history = gr.Dropdown(_run_choices(), label="最近运行", interactive=True)
                         timeline = gr.HTML(_timeline_html(None), elem_classes=["panel"])
+                        metrics = gr.HTML(_metrics_html(None), elem_classes=["pt-metrics-wrap"])
+                        live_log = gr.HTML(_live_log_html(None), elem_classes=["pt-live-wrap"])
                         export_btn = gr.Button("导出报告", elem_classes=["step-btn", "step-2"])
                         export_md = gr.File(label="Markdown 报告", interactive=False)
                         export_json = gr.File(label="JSON 报告", interactive=False)
@@ -2537,10 +2625,13 @@ def build() -> gr.Blocks:
                 _timeline_html(_RUN_STORE.get(latest) if latest else None),
                 gr.update(choices=choices),
                 gr.update(choices=choices),
+                _metrics_html(_RUN_STORE.get(latest) if latest else None),
+                _live_log_html(_RUN_STORE.get(latest) if latest else None),
             )
 
         def show_run(run_id):
-            return _timeline_html(_RUN_STORE.get(run_id) if run_id else None)
+            record = _RUN_STORE.get(run_id) if run_id else None
+            return (_timeline_html(record), _metrics_html(record), _live_log_html(record))
 
         def compare_runs(run_a, run_b):
             return _comparison_html(_RUN_STORE.get(run_a), _RUN_STORE.get(run_b))
@@ -2589,8 +2680,9 @@ def build() -> gr.Blocks:
                           chat_outputs, js=_CLEAR_CHAT_INPUT_JS, **chat_event) \
             .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
             .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
-        run_history.change(show_run, [run_history], [timeline])
+        run_history.change(show_run, [run_history], [timeline, metrics, live_log])
         run_history.change(lambda: _sessions_html(), None, [sessions])
+        session_search.change(lambda q: _sessions_html(q), [session_search], [sessions])
         export_btn.click(export_run, [run_history], [export_md, export_json])
         top_export_btn.click(export_run, [run_history], [export_md, export_json])
         share_btn.click(_share_run, [run_history], [share_md])
@@ -2621,7 +2713,7 @@ def build() -> gr.Blocks:
                       None, [analysis_game, arm, policy, seed, preset_hint])
         # 下拉与时间线在建服时只是快照；新页面加载必须重读 RunStore，
         # 否则对比选择会停在服务启动那一刻的历史（容器里只有 1 条）。
-        demo.load(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+        demo.load(refresh_runs, None, [run_history, timeline, compare_a, compare_b, metrics, live_log])
         demo.load(lambda: _sessions_html(), None, [sessions])
     return demo
 
