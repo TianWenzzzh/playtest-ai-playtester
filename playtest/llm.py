@@ -14,11 +14,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 MODELSCOPE_BASE = "https://api-inference.modelscope.cn/v1"
 
@@ -64,6 +65,7 @@ class CallStat:
     total_ms: int = 0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
+    cancelled_inflight: int = 0
     last_error: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -73,8 +75,25 @@ class CallStat:
             "avg_ms": round(self.total_ms / self.calls) if self.calls else 0,
             "prompt_tokens": self.total_prompt_tokens,
             "completion_tokens": self.total_completion_tokens,
+            "cancelled_inflight": self.cancelled_inflight,
             "last_error": self.last_error,
         }
+
+
+_REQUEST_SLOT = threading.Lock()
+_STAT_LOCK = threading.Lock()
+
+
+def _reported_usage(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    usage = {
+        key: raw[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if type(raw.get(key)) is int and raw[key] >= 0
+    }
+    if "total_tokens" not in usage and {"prompt_tokens", "completion_tokens"} <= usage.keys():
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    return usage
 
 
 class LLMClient:
@@ -83,7 +102,12 @@ class LLMClient:
         self.stat = CallStat()
 
     def complete(self, messages: list[dict[str, str]], force_json: bool = False,
-                 max_tokens: int | None = None) -> str | None:
+                 max_tokens: int | None = None,
+                 cancelled: Callable[[], bool] | None = None,
+                 usage: dict[str, int] | None = None) -> str | None:
+        if cancelled is not None and cancelled():
+            self.stat.last_error = "已取消"
+            return None
         if not self.cfg.available():
             self.stat.last_error = self.cfg.reason_unavailable()
             return None
@@ -108,31 +132,103 @@ class LLMClient:
             },
             method="POST",
         )
+        outcome: dict[str, Any] = {}
+        inflight_cancelled = False
+
+        def request() -> None:
+            try:
+                with urllib.request.urlopen(req, timeout=self.cfg.timeout_s) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                outcome["content"] = payload["choices"][0]["message"]["content"]
+                outcome["usage"] = payload.get("usage") or {}
+            except urllib.error.HTTPError as exc:
+                outcome["http_error"] = (exc.code, exc.read().decode("utf-8", "replace"))
+            except (urllib.error.URLError, ConnectionResetError, ConnectionAbortedError,
+                    BrokenPipeError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+                outcome["failure"] = exc
+            except Exception as exc:
+                outcome["exception"] = exc
+            finally:
+                try:
+                    with _STAT_LOCK:
+                        self.stat.total_ms += int((time.time() - t0) * 1000)
+                        if "content" in outcome:
+                            reported = _reported_usage(outcome.get("usage"))
+                            self.stat.total_prompt_tokens += reported.get("prompt_tokens", 0)
+                            self.stat.total_completion_tokens += reported.get("completion_tokens", 0)
+                        elif not inflight_cancelled:
+                            self.stat.failures += 1
+                            if "http_error" in outcome:
+                                code, detail = outcome["http_error"]
+                                self.stat.last_error = f"HTTPError {code}: {detail}"[:200]
+                            elif "failure" in outcome:
+                                exc = outcome["failure"]
+                                self.stat.last_error = f"{type(exc).__name__}: {exc}"[:200]
+                            elif "exception" in outcome:
+                                exc = outcome["exception"]
+                                self.stat.last_error = f"{type(exc).__name__}: {exc}"[:200]
+                finally:
+                    _REQUEST_SLOT.release()
+
         t0 = time.time()
-        self.stat.calls += 1
-        try:
-            with urllib.request.urlopen(req, timeout=self.cfg.timeout_s) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            choice = payload["choices"][0]["message"]["content"]
-            usage = payload.get("usage") or {}
+        while not _REQUEST_SLOT.acquire(timeout=0.05):
+            if cancelled is not None and cancelled():
+                self.stat.failures += 1
+                self.stat.total_ms += int((time.time() - t0) * 1000)
+                self.stat.last_error = "已取消"
+                return None
+        if cancelled is not None and cancelled():
+            _REQUEST_SLOT.release()
+            self.stat.failures += 1
             self.stat.total_ms += int((time.time() - t0) * 1000)
-            self.stat.total_prompt_tokens += int(usage.get("prompt_tokens") or 0)
-            self.stat.total_completion_tokens += int(usage.get("completion_tokens") or 0)
-            return choice
-        except urllib.error.HTTPError as exc:
-            self.stat.failures += 1
-            # 状态行（HTTP Error 400）会盖住真因；错误体里才有端点拒绝的具体理由。
-            detail = exc.read().decode("utf-8", "replace")
-            self.stat.last_error = f"HTTPError {exc.code}: {detail}"[:200]
+            self.stat.last_error = "已取消"
             return None
-        except (urllib.error.URLError, ConnectionResetError, ConnectionAbortedError,
-                BrokenPipeError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
-            self.stat.failures += 1
-            self.stat.last_error = f"{type(exc).__name__}: {exc}"[:200]
+        worker = threading.Thread(target=request, daemon=True, name="llm-request")
+        try:
+            worker.start()
+        except Exception:
+            _REQUEST_SLOT.release()
+            raise
+        with _STAT_LOCK:
+            self.stat.calls += 1
+        while worker.is_alive():
+            if cancelled is not None and cancelled():
+                with _STAT_LOCK:
+                    inflight_cancelled = True
+                    self.stat.cancelled_inflight += 1
+                    self.stat.failures += 1
+                    self.stat.last_error = "已取消"
+                return None
+            worker.join(timeout=0.05)
+        if cancelled is not None and cancelled():
+            with _STAT_LOCK:
+                self.stat.failures += 1
+                self.stat.last_error = "已取消"
             return None
+        if "exception" in outcome:
+            raise outcome["exception"]
+        if "http_error" in outcome or "failure" in outcome:
+            return None
+        if usage is not None:
+            reported = _reported_usage(outcome.get("usage"))
+            for key in ("prompt_tokens", "completion_tokens"):
+                if key in reported:
+                    usage[key] = usage.get(key, 0) + reported[key]
+            if "total_tokens" in reported:
+                usage["total_tokens"] = usage.get("total_tokens", 0) + reported["total_tokens"]
+            elif {"prompt_tokens", "completion_tokens"} <= reported.keys():
+                usage["total_tokens"] = usage.get("total_tokens", 0) + sum(
+                    reported[key] for key in ("prompt_tokens", "completion_tokens"))
+        return outcome["content"]
 
 
 _JSON_RE = re.compile(r"\{.*\}", re.S)
+_HTTP_STATUS = re.compile(r"^HTTP(?:Error)?\s+(\d{3})(?::|\s|$)")
+
+
+def safe_client_error(last_error: Any) -> str:
+    match = _HTTP_STATUS.match(str(last_error or ""))
+    return f"HTTP {match.group(1)}" if match else "LLMClient"
 
 
 def parse_json_object(text: str | None) -> dict[str, Any] | None:

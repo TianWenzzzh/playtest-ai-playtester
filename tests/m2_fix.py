@@ -58,7 +58,7 @@ for label, patch in [
     ("空操作", {"path": "index.html", "old": GAP_LINE, "new": GAP_LINE}),
 ]:
     try:
-        apply_patch(WORK / "s1", patch)
+        apply_patch(WORK / "s1", patch, set(srcs))
         check(f"{label} 被拒", False, "竟然通过了")
     except (ValueError, FileNotFoundError) as e:
         check(f"{label} 被拒", True, str(e)[:70])
@@ -176,13 +176,40 @@ except Exception as e:
 bad_fix_path = SCHEMA_WORK / "bad_fix.json"
 save_pack({k: v for k, v in pack.items() if k != "game"}, bad_fix_path)
 try:
-    md2, _ = do_fix("blocky-jump", str(bad_fix_path), "x", "y")
+    md2, _ = do_fix("blocky-jump", str(bad_fix_path), None)
     check("do_fix 缺 game 干净拒绝（不裸崩）",
           ("game" in md2 or "结构" in md2) and "KeyError" not in md2, md2[:90])
 except KeyError as e:
     check("do_fix 缺 game 干净拒绝（不裸崩）", False, f"崩成 KeyError: {e}")
 except Exception as e:
     check("do_fix 缺 game 干净拒绝（不裸崩）", False, f"{type(e).__name__}: {e}")
+
+print("== 6b-2. 修复结果同步右栏本局结论（成功转绿、失败保持红、跳过不覆盖） ==")
+try:
+    from playtest.ui import _verdict_after_fix
+    previous = "## 本局结论：**unwinnable** 🔴"
+    green = _verdict_after_fix(
+        "## 修复结果：红转绿 ✅",
+        json.dumps({"ok": True, "defect_before": {"kind": "unwinnable"},
+                    "defect_after": None, "regression": {"seeds": 5, "defects": {}, "errors": 0}}),
+        previous,
+    )
+    red = _verdict_after_fix(
+        "## 修复结果：仍然红 🔴",
+        json.dumps({"ok": False, "defect_before": {"kind": "unwinnable"},
+                    "defect_after": {"kind": "unwinnable"}, "regression": {}}),
+        previous,
+    )
+    skipped = _verdict_after_fix("先跑一次试玩拿到复现包。", json.dumps(
+        {"skipped": True, "reason": "还没有复现包"}), previous)
+    check("修复成功把右栏结论改为红转绿且不沿用旧红判据",
+          green.startswith("## 本局结论：**红转绿** ✅") and "修复前判据" in green,
+          green[:120])
+    check("修复失败把右栏结论改为修复未通过",
+          red.startswith("## 本局结论：**修复未通过** 🔴"), red[:120])
+    check("修复跳过不覆盖已有本局结论", skipped == previous, skipped[:120])
+except Exception as e:
+    check("修复结果同步右栏本局结论", False, f"{type(e).__name__}: {e}")
 
 print("== 6c. replay_repeat ingestion 同样干净拒绝坏包（堵 tools/replay_repeat.py:97 裸 json.loads 旁路） ==")
 # 起因（两轮评审登记的非阻断 backlog P3-1/P2-1，本批闭合）：replay_repeat 用裸 json.loads 读包，

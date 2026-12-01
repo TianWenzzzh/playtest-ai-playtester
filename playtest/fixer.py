@@ -30,14 +30,15 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .agent import CuriosityPolicy, diagnose, run_episode
+from .agent import CuriosityPolicy, diagnose_outcome, run_episode
 from .env import BrowserEnv
 
 
 class Proposer(Protocol):
     name: str
 
-    def propose(self, pack: dict[str, Any], sources: dict[str, str]) -> dict[str, Any] | None: ...
+    def propose(self, pack: dict[str, Any], sources: dict[str, str],
+                feedback: dict[str, Any] | None = None) -> dict[str, Any] | None: ...
 
 
 class ManualProposer:
@@ -48,7 +49,7 @@ class ManualProposer:
     def __init__(self, patch: dict[str, Any]) -> None:
         self._patch = patch
 
-    def propose(self, pack, sources):
+    def propose(self, pack, sources, feedback=None):
         return self._patch
 
 
@@ -60,6 +61,7 @@ class LLMProposer:
     """
 
     name = "llm"
+    PROMPT_VERSION = "fix-proposer/2"
 
     def __init__(self, client: Any = None, max_diff_chars: int = 1200) -> None:
         from .llm import LLMClient
@@ -67,7 +69,7 @@ class LLMProposer:
         self.client = client or LLMClient()
         self.max_diff_chars = max_diff_chars
 
-    def propose(self, pack, sources):
+    def propose(self, pack, sources, feedback=None):
         if not self.client.cfg.available():
             return None
         defect = pack["defect"]
@@ -80,6 +82,7 @@ class LLMProposer:
                 '{"path": "...", "old": "<必须逐字来自原文且全文只出现一次>", '
                 '"new": "<替换后的原文>", "explanation": "<一句话>"}\n'
                 "不要重写整个文件，不要顺手改无关的地方。"
+                "如果给出执行反馈，必须针对失败原因修改上一版补丁，不能原样重复。"
             )},
             {"role": "user", "content": json.dumps({
                 "defect_kind": defect["kind"],
@@ -87,6 +90,7 @@ class LLMProposer:
                 "defect_detail": defect.get("detail", {}).get("state"),
                 "seed": pack["initial_state"]["seed"],
                 "source_files": joined[:12000],
+                "execution_feedback": feedback,
             }, ensure_ascii=False)},
         ]
         obj = None
@@ -110,6 +114,22 @@ class LLMProposer:
 
 
 @dataclass
+class FixAttempt:
+    number: int
+    result: FixResult | None = None
+    error_code: str | None = None
+    cost: dict[str, int] = field(default_factory=dict)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "attempt": self.number,
+            "result": self.result._to_json(include_attempts=False) if self.result is not None else None,
+            "error_code": self.error_code,
+            "cost": self.cost,
+        }
+
+
+@dataclass
 class FixResult:
     ok: bool
     proposer: str
@@ -118,9 +138,15 @@ class FixResult:
     defect_after: dict[str, Any] | None
     regression: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    attempts: list[FixAttempt] = field(default_factory=list)
+    defect_check: str = "clear"
+    defect_check_reason: str = ""
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        return self._to_json(include_attempts=True)
+
+    def _to_json(self, *, include_attempts: bool) -> dict[str, Any]:
+        data = {
             "ok": self.ok,
             "proposer": self.proposer,
             "patch": {k: v for k, v in self.patch.items() if k in ("path", "old", "new", "explanation")},
@@ -128,7 +154,12 @@ class FixResult:
             "defect_after": _brief(self.defect_after),
             "regression": self.regression,
             "notes": self.notes,
+            "defect_check": self.defect_check,
+            "defect_check_reason": self.defect_check_reason,
         }
+        if include_attempts:
+            data["attempts"] = [attempt.to_json() for attempt in self.attempts]
+        return data
 
 
 def _brief(d: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -153,39 +184,46 @@ def stage_sources(game_dir: pathlib.Path, dest: pathlib.Path) -> dict[str, str]:
     return sources
 
 
-def apply_patch(staged: pathlib.Path, patch: dict[str, Any]) -> None:
-    """逐字替换，且断言锚点恰好出现一次。
+class PatchRejected(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.patch: dict[str, Any] = {}
+        self.attempts: list[FixAttempt] = []
 
-    old 出现 0 次 = 补丁打在了不存在的地方（等于没改）；
-    出现 2 次 = 会改到不该改的地方。两种都必须炸，不能静默通过。
-    """
-    path = staged / patch["path"]
-    if not path.exists():
-        raise FileNotFoundError(f"补丁目标不存在: {patch['path']}")
+
+def apply_patch(staged: pathlib.Path, patch: dict[str, Any], allowed_paths: set[str]) -> None:
+    """逐字替换，且断言锚点恰好出现一次。"""
+    rel = patch.get("path")
+    if (not isinstance(rel, str) or not rel or rel.startswith("/") or ":" in rel
+            or "\\" in rel or "\0" in rel
+            or any(part in {"", ".", ".."} for part in rel.split("/"))
+            or rel not in allowed_paths):
+        raise PatchRejected("patch_path_not_allowed", f"补丁目标不在受信源文件白名单中: {rel!r}")
+    root = staged.resolve()
+    path = (staged / rel).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise PatchRejected("patch_path_outside_staged", f"补丁目标不是 staged 内的文件: {rel!r}")
     text = path.read_text(encoding="utf-8")
     old, new = patch["old"], patch["new"]
     if old == new:
-        raise ValueError("补丁是空操作（old == new），这类'修复'永远不会改变判据")
+        raise PatchRejected("patch_is_noop", "补丁是空操作（old == new），这类'修复'永远不会改变判据")
     n = text.count(old)
     if n != 1:
-        raise ValueError(f"锚点出现 {n} 次，要求恰好 1 次：{patch['path']} :: {old[:60]!r}")
+        raise PatchRejected("anchor_not_unique",
+                            f"锚点出现 {n} 次，要求恰好 1 次：{patch['path']} :: {old[:60]!r}")
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
-def rerun_defect(url: str, pack: dict[str, Any], horizon: int = 12) -> dict[str, Any] | None:
-    """用同一 (seed, 走到缺陷局面的动作前缀) 重跑，看缺陷判据是否还开火。
-
-    注意这里比的不是哈希 —— 游戏代码已经变了，哈希必然不同。
-    要复用的是"走到那个局面的路径"，判据是缺陷本身还在不在。
-
-    🔴 用 witness_prefix 而不是整条 actions：尸检类缺陷是在"致死的那一步之前"
-    诊断出来的，整条重放会走到终局，而终局状态下 probe_deadend 直接返回 None ——
-    那会让任何补丁都被判成"修好了"。
-    """
+def rerun_defect(url: str, pack: dict[str, Any], horizon: int = 12) -> dict[str, Any]:
+    """用同一 (seed, 走到缺陷局面的动作前缀) 重跑，并保留不可判定状态。"""
     prefix = (pack["defect"].get("detail", {}).get("witness_prefix")
               or [a["action"] for a in pack["actions"]])
     seed = pack["initial_state"]["seed"]
-    return diagnose(url, seed, prefix, horizon=horizon)
+    try:
+        return diagnose_outcome(url, seed, prefix, horizon=horizon)
+    except Exception:
+        return {"status": "inconclusive", "reason": "execution_error", "defect": None}
 
 
 def regression(staged_url: str, seeds: list[int], max_steps: int = 40) -> dict[str, Any]:
@@ -201,14 +239,15 @@ def regression(staged_url: str, seeds: list[int], max_steps: int = 40) -> dict[s
     return {"seeds": len(seeds), "defects": kinds, "errors": errors}
 
 
-def fix_verdict(after: dict[str, Any] | None, reg: dict[str, Any]) -> tuple[bool, list[str]]:
-    """"修好了"这个词到底由哪几条腿撑着 —— **纯函数**，负控不用开浏览器。
-
-    🔴 这条是补出来的缺陷：原先 `ok = (after is None)`，回归只进 notes 不进判定。
-    于是"把这一处修好、把别处弄坏"的补丁会被界面写成「红转绿 ✅」，
-    而本模块文档串承诺过"少任何一条，'我修好了'就只是模型的一句话"。
-    现在三条腿都在布尔值里：缺陷不再开火、其余种子没有新缺陷、其余种子没有跑炸。
-    """
+def fix_verdict(after: dict[str, Any] | None, reg: dict[str, Any],
+                defect_check: str = "clear", reason: str = "") -> tuple[bool, list[str]]:
+    """"修好了"必须由明确 clear、无回归缺陷、无回归错误三条腿共同支撑。"""
+    if defect_check == "inconclusive":
+        return False, [f"缺陷复验不可判定：{reason or '原因未记录'}"]
+    if defect_check == "defect":
+        return False, [f"缺陷仍存在：{after['kind'] if after else '详情缺失'}"]
+    if defect_check != "clear":
+        return False, [f"缺陷复验状态无效：{defect_check}"]
     if after:
         return False, [f"缺陷仍存在：{after['kind']}"]
     if reg.get("defects"):
@@ -218,37 +257,59 @@ def fix_verdict(after: dict[str, Any] | None, reg: dict[str, Any]) -> tuple[bool
     return True, ["缺陷判据不再开火"]
 
 
-def fix(
+def _fix_once(
     game_dir: pathlib.Path,
     pack: dict[str, Any],
     proposer: Proposer,
     workdir: pathlib.Path,
     regression_seeds: list[int] | None = None,
+    expected_source_digest: str | None = None,
+    feedback: dict[str, Any] | None = None,
 ) -> FixResult:
     game_dir = game_dir.resolve()
     staged = workdir / "staged"
     if staged.exists():
         shutil.rmtree(staged)
     sources = stage_sources(game_dir, staged)
+    if expected_source_digest is not None:
+        from tools.certify import source_digest
 
-    patch = proposer.propose(pack, sources)
+        if source_digest(staged) != expected_source_digest:
+            raise PatchRejected("source_digest_drift", "staged 源码摘要与审批时不一致")
+
+    if feedback is None:
+        patch = proposer.propose(pack, sources)
+    else:
+        patch = proposer.propose(pack, sources, feedback=feedback)
     if not patch:
+        stat = getattr(getattr(proposer, "client", None), "stat", None)
+        last_error = getattr(stat, "last_error", "")
+        from .llm import safe_client_error
+
         return FixResult(
             ok=False, proposer=proposer.name, patch={},
             defect_before=pack["defect"], defect_after=None,
             notes=[f"{proposer.name} 未给出补丁",
-                   getattr(getattr(proposer, "client", None), "stat", None)
-                   and proposer.client.stat.last_error or ""],
+                   safe_client_error(last_error) if last_error else ""],
         )
     patch.setdefault("proposer", proposer.name)
 
-    apply_patch(staged, patch)
+    try:
+        apply_patch(staged, patch, set(sources))
+    except PatchRejected as exc:
+        exc.patch = {k: v for k, v in patch.items() if k in ("path", "old", "new", "explanation")}
+        raise
     patched_url = (staged / "index.html").resolve().as_uri()
 
-    after = rerun_defect(patched_url, pack)
+    outcome = rerun_defect(patched_url, pack)
+    if not isinstance(outcome, dict) or outcome.get("status") not in ("defect", "clear", "inconclusive"):
+        outcome = {"status": "inconclusive", "reason": "invalid_outcome", "defect": None}
+    after = outcome.get("defect")
+    defect_check = outcome["status"]
+    defect_check_reason = str(outcome.get("reason") or "")
     reg = regression(patched_url, regression_seeds or [pack["initial_state"]["seed"] + i for i in range(1, 6)])
 
-    ok, why = fix_verdict(after, reg)
+    ok, why = fix_verdict(after, reg, defect_check, defect_check_reason)
     notes = list(why)
     if patch.get("proposer") == "manual":
         notes.append("补丁由人工提供，本次验证的是验证机器本身，不是模型的修复能力")
@@ -261,4 +322,113 @@ def fix(
         defect_after=after,
         regression=reg,
         notes=notes,
+        defect_check=defect_check,
+        defect_check_reason=defect_check_reason,
     )
+
+
+_COST_FIELDS = {
+    "calls": "calls",
+    "failures": "failures",
+    "prompt_tokens": "total_prompt_tokens",
+    "completion_tokens": "total_completion_tokens",
+    "total_ms": "total_ms",
+}
+
+
+def _cost_snapshot(proposer: Proposer) -> dict[str, int]:
+    stat = getattr(getattr(proposer, "client", None), "stat", None)
+    return {field: int(getattr(stat, attribute, 0) or 0)
+            for field, attribute in _COST_FIELDS.items()}
+
+
+def _cost_delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+    return {field: after[field] - before[field] for field in _COST_FIELDS}
+
+
+def _rejection_feedback(number: int, error: PatchRejected) -> dict[str, Any]:
+    return {
+        "attempt": number,
+        "error_code": error.code,
+        "rejected_patch": error.patch,
+    }
+
+
+def _result_feedback(number: int, result: FixResult) -> dict[str, Any]:
+    return {
+        "attempt": number,
+        "defect_after": result.defect_after,
+        "regression": result.regression,
+        "patch": {k: v for k, v in result.patch.items()
+                  if k in ("path", "old", "new", "explanation")},
+        "notes": result.notes,
+    }
+
+
+def fix(
+    game_dir: pathlib.Path,
+    pack: dict[str, Any],
+    proposer: Proposer,
+    workdir: pathlib.Path,
+    regression_seeds: list[int] | None = None,
+    expected_source_digest: str | None = None,
+    max_revisions: int = 0,
+    feedback: dict[str, Any] | None = None,
+) -> FixResult:
+    if max_revisions < 0:
+        raise ValueError("max_revisions must be non-negative")
+
+    attempts: list[FixAttempt] = []
+    next_feedback = feedback
+    last_result: FixResult | None = None
+    last_error: PatchRejected | None = None
+
+    for index in range(max_revisions + 1):
+        before = _cost_snapshot(proposer)
+        try:
+            last_result = _fix_once(
+                game_dir, pack, proposer, workdir,
+                regression_seeds=regression_seeds,
+                expected_source_digest=expected_source_digest,
+                feedback=next_feedback,
+            )
+            last_error = None
+        except PatchRejected as exc:
+            last_result = None
+            last_error = exc
+        except Exception as exc:
+            attempts.append(FixAttempt(
+                number=index + 1,
+                error_code="execution_error",
+                cost=_cost_delta(before, _cost_snapshot(proposer)),
+            ))
+            exc.attempts = attempts
+            raise
+        attempt = FixAttempt(
+            number=index + 1,
+            result=last_result,
+            error_code=last_error.code if last_error is not None else None,
+            cost=_cost_delta(before, _cost_snapshot(proposer)),
+        )
+        attempts.append(attempt)
+
+        if last_result is not None and last_result.ok:
+            break
+        if index >= max_revisions:
+            break
+        if last_error is not None:
+            if last_error.code == "source_digest_drift":
+                break
+            next_feedback = _rejection_feedback(index + 1, last_error)
+        elif last_result is not None and last_result.patch:
+            next_feedback = _result_feedback(index + 1, last_result)
+        else:
+            break
+
+    if last_error is not None:
+        last_error.attempts = attempts
+        raise last_error
+    if last_result is None:
+        raise RuntimeError("fix loop produced no result")
+    last_result.attempts = attempts
+    return last_result

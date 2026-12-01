@@ -58,6 +58,25 @@ def main() -> int:
         check("日志哈希与文件一致", hashlib.sha256(first_log.read_bytes()).hexdigest()
               == latest["steps"][0]["log_sha256"], latest["steps"][0]["log_sha256"][:16])
 
+        names = [step.name for step in certify.steps_for(root, "fast", sys.executable)]
+        check("fast 认证覆盖 evidence、修复评测与对话流测试",
+              all(name in names for name in (
+                  "tests/m11_evidence.py", "tests/m12_fix_benchmark.py",
+                  "tests/m13_progress.py", "tests/m13_ui_stream.py")),
+              str(names))
+        check("fast 认证包含健康检查且仍只跑核心套件",
+              "tests/m15_health.py" in names
+              and "benchmark.run" not in names
+              and "tests/m3_offline.py" not in names,
+              str(names))
+
+        full_names = [step.name for step in certify.steps_for(root, "full", sys.executable)]
+        check("full 认证保持 22 步且不重复 fast-only 健康检查",
+              len(full_names) == 22 and "tests/m15_health.py" not in full_names
+              and all(name in full_names for name in (
+                  "tests/m19_runtime.py", "tests/m20_memory.py", "tests/m21_evolver.py")),
+              f"count={len(full_names)} steps={full_names}")
+
     print("\n== 2. 证据目录不许污染源码摘要 ==")
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)

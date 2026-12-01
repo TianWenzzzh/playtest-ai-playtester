@@ -98,6 +98,10 @@ with BrowserEnv(GAME, headless=True) as env:
 print("== 5. 探索器开火 + 复现包回放校验 ==")
 res = run_episode(GAME, SEED, CuriosityPolicy(SEED), max_steps=40)
 check("探索器发现缺陷", res.defect is not None, res.error or f"probes={res.probes}")
+if res.pack:
+    check("EpisodeResult 暴露原始动作轨迹",
+          res.action_trace == res.pack["actions"],
+          f"trace={len(res.action_trace)} pack={len(res.pack['actions'])}")
 if res.defect:
     print("     缺陷类型:", res.defect["kind"])
     print("     签名:", res.defect["signature"])
@@ -213,7 +217,7 @@ class _FakeClient:
         self.stat = _FakeStat()
         self.reply = reply
 
-    def complete(self, messages):
+    def complete(self, messages, force_json=False, max_tokens=None, cancelled=None, usage=None):
         self.stat.calls += 1
         return self.reply
 

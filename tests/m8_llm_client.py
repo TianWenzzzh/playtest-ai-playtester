@@ -15,6 +15,7 @@ import os
 import pathlib
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -57,7 +58,7 @@ class _Handler(BaseHTTPRequestHandler):
                        if st.get("patch_budget") and body["max_tokens"] >= 2000
                        else "" if st.get("patch_budget") else json.dumps({"action": "jump", "reason": "ok"}, ensure_ascii=False))
             payload = json.dumps({"choices": [{"message": {"content": content}}],
-                                  "usage": {"prompt_tokens": 5, "completion_tokens": 7}}).encode("utf-8")
+                                  **({} if st.get("omit_usage") else {"usage": st.get("usage", {"prompt_tokens": 5, "completion_tokens": 7})})}).encode("utf-8")
             self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -83,6 +84,108 @@ def main() -> int:
               f"out={out1!r} last_error={c1.stat.last_error!r}")
         check("默认请求体里没有 response_format", "response_format" not in body1,
               json.dumps(body1, ensure_ascii=False)[:160])
+        captured_usage = {}
+        c_usage = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        c_usage.complete(msgs, usage=captured_usage)
+        check("单次调用捕获 API 回报的真实 token", captured_usage == {
+            "prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12,
+        }, f"usage={captured_usage}")
+        srv.state["omit_usage"] = True
+        missing_usage = {}
+        c_missing = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        c_missing.complete(msgs, usage=missing_usage)
+        check("API 未回报 usage 时不得伪造零 token", missing_usage == {}, f"usage={missing_usage}")
+        srv.state.pop("omit_usage", None)
+        srv.state["usage"] = {"prompt_tokens": "bad", "completion_tokens": 7}
+        from playtest.llm import _REQUEST_SLOT
+        c_bad_usage = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        c_bad_usage.complete(msgs)
+        following = {}
+
+        def next_call():
+            c_next = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+            following["out"] = c_next.complete(msgs)
+
+        srv.state["usage"] = {"prompt_tokens": 5, "completion_tokens": 7}
+        worker = threading.Thread(target=next_call, daemon=True)
+        worker.start()
+        worker.join(2)
+        leaked = _REQUEST_SLOT.locked()
+        if leaked:
+            _REQUEST_SLOT.release()
+        check("非法 usage 不泄漏全局请求槽，后续调用可完成",
+              not leaked and not worker.is_alive() and "jump" in str(following.get("out")),
+              f"leaked={leaked} alive={worker.is_alive()} out={following.get('out')!r}")
+        from types import SimpleNamespace
+        from playtest.policies import LLMPolicy
+        run_usage = {}
+        policy_client = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        run_policy = LLMPolicy(client=policy_client, usage=run_usage)
+        snap = SimpleNamespace(data={}, hash="state")
+        run_policy.choose(["jump"], snap, set(), [])
+        run_policy.choose(["jump"], snap, set(), ["jump"])
+        check("同一运行的多次策略调用累加真实 token", run_usage == {
+            "prompt_tokens": 10, "completion_tokens": 14, "total_tokens": 24,
+        }, f"usage={run_usage}")
+
+        srv.state["usage"] = {"total_tokens": 10}
+        mixed_usage = {}
+        mixed_client = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        mixed_client.complete(msgs, usage=mixed_usage)
+        srv.state["usage"] = {"prompt_tokens": 5, "completion_tokens": 7}
+        mixed_client.complete(msgs, usage=mixed_usage)
+        check("混合 usage 形态不覆盖先前累计的 total_tokens", mixed_usage == {
+            "prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 22,
+        }, f"usage={mixed_usage}")
+
+        print("== 1b. usage 形态矩阵：只累计真实分项，非法值不得污染统计 ==")
+        usage_cases = [
+            ("both", {"prompt_tokens": 5, "completion_tokens": 7},
+             {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}),
+            ("total-only", {"total_tokens": 10}, {"total_tokens": 10}),
+            ("prompt-only", {"prompt_tokens": 5}, {"prompt_tokens": 5}),
+            ("completion-only", {"completion_tokens": 7}, {"completion_tokens": 7}),
+            ("none", None, {}),
+            ("illegal-bool", {"prompt_tokens": True, "completion_tokens": 7}, {"completion_tokens": 7}),
+            ("illegal-negative", {"prompt_tokens": -1, "completion_tokens": 7}, {"completion_tokens": 7}),
+            ("illegal-container", {"prompt_tokens": [5], "completion_tokens": {"value": 7}}, {}),
+        ]
+        matrix_client = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        for label, reported, expected in usage_cases:
+            captured = {}
+            srv.state["usage"] = reported
+            matrix_client.complete(msgs, usage=captured)
+            check(f"usage {label}", captured == expected, f"usage={captured}")
+        srv.state["omit_usage"] = True
+        missing_again = {}
+        matrix_client.complete(msgs, usage=missing_again)
+        check("usage missing", missing_again == {}, f"usage={missing_again}")
+        srv.state.pop("omit_usage", None)
+
+        preaccumulated = {"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 350}
+        srv.state["usage"] = {"prompt_tokens": 5, "completion_tokens": 7}
+        matrix_client.complete(msgs, usage=preaccumulated)
+        check("usage preaccumulated adds each response once", preaccumulated == {
+            "prompt_tokens": 105, "completion_tokens": 207, "total_tokens": 362,
+        }, f"usage={preaccumulated}")
+
+        single_fields = {}
+        srv.state["usage"] = {"prompt_tokens": 5}
+        matrix_client.complete(msgs, usage=single_fields)
+        srv.state["usage"] = {"completion_tokens": 7}
+        matrix_client.complete(msgs, usage=single_fields)
+        check("usage split single fields do not invent total", single_fields == {
+            "prompt_tokens": 5, "completion_tokens": 7,
+        }, f"usage={single_fields}")
+
+        both_then_total = {}
+        srv.state["usage"] = {"prompt_tokens": 5, "completion_tokens": 7}
+        matrix_client.complete(msgs, usage=both_then_total)
+        srv.state["usage"] = {"total_tokens": 10}
+        matrix_client.complete(msgs, usage=both_then_total)
+        check("usage both then total keeps prior derived total", both_then_total == {
+            "prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 22,
+        }, f"usage={both_then_total}")
 
         print("== 2. 显式 force_json=True 仍发 response_format（保留 SGLang/DGX 能力）==")
         srv.state["reject_rf"] = False
@@ -118,6 +221,116 @@ def main() -> int:
               proposed is not None and proposed["old"] == "gap=6" and proposed["new"] == "gap=3")
         check("补丁请求留足输出预算", bool(srv.state["bodies"]) and
               all(b["max_tokens"] >= 2000 for b in srv.state["bodies"]))
+
+        print("== 4b. 调用前取消不得发出请求 ==")
+        c_pre = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        request_started = []
+
+        def unexpected_request(*args, **kwargs):
+            request_started.append(True)
+            raise AssertionError("调用前取消不应进入 urlopen")
+
+        pre_error = ""
+        try:
+            with patch("playtest.llm.urllib.request.urlopen", unexpected_request):
+                out_pre = c_pre.complete(msgs, cancelled=lambda: True)
+        except Exception as exc:
+            out_pre = None
+            pre_error = f"{type(exc).__name__}: {exc}"
+        check("调用前取消返回空且零请求", out_pre is None and not request_started
+              and c_pre.stat.calls == 0 and c_pre.stat.last_error == "已取消" and not pre_error,
+              f"out={out_pre!r} requests={len(request_started)} calls={c_pre.stat.calls} "
+              f"last_error={c_pre.stat.last_error!r} error={pre_error}")
+
+        print("== 4c. 调用中取消停止等待并丢弃迟到响应 ==")
+        entered = threading.Event()
+        second_entered = threading.Event()
+        release = threading.Event()
+        requests = []
+
+        class SlowResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": '{"action":"jump"}'}}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 7}}).encode("utf-8")
+
+        def slow_request(*args, **kwargs):
+            requests.append(True)
+            if len(requests) == 1:
+                entered.set()
+            else:
+                second_entered.set()
+            release.wait(5)
+            return SlowResponse()
+
+        c_live = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        c_next = LLMClient(LLMConfig(base_url=base, api_key="test-key", model="test-model"))
+        cancel = threading.Event()
+        live = {}
+        live_usage = {}
+        following = {}
+        following_done = threading.Event()
+
+        def run_cancellable():
+            try:
+                live["out"] = c_live.complete(msgs, cancelled=cancel.is_set, usage=live_usage)
+            except Exception as exc:
+                live["error"] = f"{type(exc).__name__}: {exc}"
+
+        def run_following():
+            try:
+                following["out"] = c_next.complete(msgs)
+            except Exception as exc:
+                following["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                following_done.set()
+
+        runner = threading.Thread(target=run_cancellable)
+        next_runner = None
+        following_finished = False
+        try:
+            with patch("playtest.llm.urllib.request.urlopen", slow_request):
+                runner.start()
+                reached_request = entered.wait(1)
+                time.sleep(0.08)
+                cancel.set()
+                runner.join(1)
+                stopped = not runner.is_alive()
+                next_runner = threading.Thread(target=run_following)
+                next_runner.start()
+                serialized = not second_entered.wait(0.2)
+                release.set()
+                following_finished = following_done.wait(10)
+        finally:
+            release.set()
+            runner.join(2)
+            if next_runner is not None:
+                next_runner.join(2)
+        time.sleep(0.1)
+        check("调用中取消及时返回空且不计为成功", reached_request and stopped
+              and live.get("out") is None and "error" not in live
+              and c_live.stat.calls == 1 and c_live.stat.failures == 1
+              and c_live.stat.last_error == "已取消" and c_live.stat.total_ms > 0,
+              f"entered={reached_request} stopped={stopped} live={live} calls={c_live.stat.calls} "
+              f"failures={c_live.stat.failures} total_ms={c_live.stat.total_ms} "
+              f"last_error={c_live.stat.last_error!r}")
+        check("取消后的在途请求释放前不叠加下一次模型请求",
+              serialized and following_finished and len(requests) == 2 and second_entered.is_set()
+              and not next_runner.is_alive() and following.get("out") is not None
+              and "error" not in following,
+              f"serialized={serialized} finished={following_finished} requests={len(requests)} following={following}")
+        check("迟到的成功响应仍计入真实 token，但内容不回写报告",
+              c_live.stat.total_prompt_tokens == 5 and c_live.stat.total_completion_tokens == 7
+              and getattr(c_live.stat, "cancelled_inflight", 0) == 1
+              and c_live.stat.as_dict()["cancelled_inflight"] == 1,
+              f"prompt={c_live.stat.total_prompt_tokens} completion={c_live.stat.total_completion_tokens} "
+              f"cancelled_inflight={getattr(c_live.stat, 'cancelled_inflight', None)}")
+        check("取消后 caller usage 保持为空", live_usage == {}, f"usage={live_usage}")
     finally:
         srv.shutdown()
         srv.server_close()

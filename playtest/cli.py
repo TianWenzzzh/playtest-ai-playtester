@@ -19,11 +19,22 @@ import pathlib
 import sys
 from typing import Any
 
-from .agent import POLICIES, run_episode, sweep, verify_pack
+from .agent import POLICIES, run_episode, run_seed_episode, verify_pack
 from .env import shutdown_browser
 from .llm import LLMClient, LLMConfig
 from .offline import OfflineMirror, capture, harvest_episodes, summarize, top_up, warm_clicks
+from .runtime import (
+    AgentRuntime,
+    DigestDrift,
+    NodeFailed,
+    NodeSpec,
+    RuntimeStore,
+    TaskGraph,
+    ToolRegistry,
+)
 from .trace import load_pack, save_pack
+
+LAST_SCAN_RUN_ID: str | None = None
 
 
 def _mirror(path: str | None) -> OfflineMirror | None:
@@ -49,6 +60,7 @@ def _uri_or_url(target: str) -> str:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    global LAST_SCAN_RUN_ID
     url = _uri_or_url(args.game)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     cls = POLICIES.get(args.policy)
@@ -57,15 +69,55 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 2
 
     out_dir = pathlib.Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
     mirror = _mirror(args.har)
-    report = sweep(url, seeds, lambda s: cls(seed=s), out_dir,
-                   max_steps=args.max_steps, offline=mirror)
+    mirror_tag = str(getattr(mirror, "path", "") or "")
+    store = RuntimeStore(pathlib.Path(
+        getattr(args, "runtime_db", None) or (out_dir / "runtime.sqlite3")))
+    registry = ToolRegistry()
+
+    def run_episode_node(ctx) -> dict[str, Any]:
+        seed = int(ctx.inputs["seed"])
+        policy = POLICIES[args.policy](seed=seed)
+        return run_seed_episode(ctx.inputs["game"], seed, policy, out_dir,
+                                max_steps=int(ctx.inputs["max_steps"]), offline=mirror)
+
+    registry.register("episode", run_episode_node, capabilities=("scan",))
+    graph = TaskGraph(nodes=tuple(
+        NodeSpec(name=f"seed-{seed}", tool="episode",
+                 inputs={"seed": seed, "game": url, "max_steps": args.max_steps},
+                 idempotency_key=f"scan:{url}:{args.policy}:{seed}:{args.max_steps}:{mirror_tag}:{out_dir.resolve()}")
+        for seed in seeds
+    ))
+    runtime = AgentRuntime(store, registry, capabilities=("scan",))
+    inputs = {"game": url, "policy": args.policy, "max_steps": args.max_steps,
+              "seeds": seeds}
+    resume = getattr(args, "resume", None)
+    if resume:
+        try:
+            runtime.resume(resume, graph=graph)
+        except DigestDrift as exc:
+            print(f"续跑被拒：{exc}", file=sys.stderr)
+            return 2
+        run_id = resume
+    else:
+        run_id = runtime.start(graph, inputs)
+    LAST_SCAN_RUN_ID = run_id
+    try:
+        outcome = runtime.run(run_id)
+    except NodeFailed as exc:
+        print(f"扫描节点失败：{exc.node}（{exc.code}）", file=sys.stderr)
+        return 1
+    rows = [outcome.outputs.get(f"seed-{seed}") for seed in seeds]
+    report = {"game": url, "episodes": [row for row in rows if row is not None]}
     hits = [e for e in report["episodes"] if e["defect"]]
     if mirror is not None:
         report["mirror"] = mirror.report()
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"\n{len(seeds)} 局 · 开火 {len(hits)} · 回放通过 "
           f"{sum(1 for e in hits if e.get('replayed'))}", file=sys.stderr)
+    print(f"运行时任务：{run_id}（中断后用 playtest scan … --resume {run_id} 续跑）",
+          file=sys.stderr)
     for note in dict.fromkeys(e.get("render_note") or "" for e in report["episodes"]):
         if note:
             # 🔴 软件渲染下"画面没动"是仪器的环境，不是游戏的缺陷 —— 报警必须出现在读数旁边，
@@ -172,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--out", default="out/scan")
     s.add_argument("--fail-on-defect", action="store_true", help="发现缺陷时退出码为 1（CI 用）")
     s.add_argument("--har", default=None, help="用离线包重放（零联网）；先跑 playtest capture")
+    s.add_argument("--resume", default=None, help="续跑上一次扫描的运行时任务（不重复已完成的局）")
+    s.add_argument("--runtime-db", default=None, help="运行时状态库路径（默认 <out>/runtime.sqlite3）")
     s.set_defaults(fn=cmd_scan)
 
     r = sub.add_parser("replay", help="校验一个复现包是否真的可复现")

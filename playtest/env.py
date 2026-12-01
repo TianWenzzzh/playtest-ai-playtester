@@ -25,6 +25,31 @@ _FALLBACK_BROWSERS = [
 ]
 
 
+def _readable(path: pathlib.Path | str) -> bool:
+    """路径是否存在且当前用户能 stat。
+
+    非 root 容器里 /root 无权访问，pathlib.Path.exists() 会抛 PermissionError
+    （Python 3.12 只在部分 errno 上返回 False），那会让整个浏览器定位崩掉。
+    """
+    try:
+        return pathlib.Path(path).exists()
+    except OSError:
+        return False
+
+
+def _browser_bases() -> list[pathlib.Path]:
+    """候选安装根目录。PLAYWRIGHT_BROWSERS_PATH 是 Playwright 自己的约定，
+    容器镜像把浏览器装在那儿，比硬编码的 ~/.cache 更可靠。"""
+    import os
+
+    bases: list[pathlib.Path] = []
+    env_root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if env_root:
+        bases.append(pathlib.Path(env_root))
+    bases.extend(_FALLBACK_BROWSERS)
+    return bases
+
+
 def resolve_browser() -> str | None:
     """找一个能用的 Chromium。
 
@@ -35,19 +60,23 @@ def resolve_browser() -> str | None:
     import os
 
     env_override = os.environ.get("PLAYTEST_BROWSER")
-    if env_override and pathlib.Path(env_override).exists():
+    if env_override and _readable(env_override):
         return env_override
 
     candidates: list[pathlib.Path] = []
-    for base in _FALLBACK_BROWSERS:
-        if not base.exists():
-            continue
-        for sub in sorted(base.glob("chromium-*/chrome-win*/chrome.exe"), reverse=True):
-            candidates.append(sub)
-        for sub in sorted(base.glob("chromium-*/chrome-linux/chrome"), reverse=True):
-            candidates.append(sub)
+    for base in _browser_bases():
+        for pattern in (
+            "chromium-*/chrome-win*/chrome.exe",
+            "chromium-*/chrome-linux*/chrome",
+            "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell",
+        ):
+            try:
+                found = sorted(base.glob(pattern), reverse=True)
+            except OSError:
+                continue
+            candidates.extend(found)
     for p in candidates:
-        if p.exists():
+        if _readable(p):
             return str(p)
 
     for win in (
@@ -55,7 +84,7 @@ def resolve_browser() -> str | None:
         pathlib.Path("C:/Program Files/Microsoft/Edge/Application/msedge.exe"),
         pathlib.Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
     ):
-        if win.exists():
+        if _readable(win):
             return str(win)
     return None
 
@@ -121,7 +150,7 @@ class Snapshot:
         }
 
 
-_shared: dict[str, Any] = {"pw": None, "browser": None, "headless": None}
+_shared: dict[str, Any] = {"pw": None, "browser": None, "headless": None, "sandboxed": None}
 
 # 埋点/广告/统计域名。它们的请求失败是网络环境的正常结果，不是游戏缺陷。
 _TRACKER_HOSTS = ("mmstat.com", "gm.mmstat", "google-analytics", "googletagmanager",
@@ -134,7 +163,7 @@ def _is_tracker(url: str) -> bool:
     return any(h in low for h in _TRACKER_HOSTS)
 
 
-def shared_browser(headless: bool = True):
+def shared_browser(headless: bool = True, *, sandboxed: bool = False):
     """一个进程只起一个浏览器。
 
     不是优化，是正确性要求：诊断要"另开一个实例"，而它是在录制实例还开着的时候被调用的。
@@ -146,20 +175,32 @@ def shared_browser(headless: bool = True):
 
     if os.environ.get("PLAYTEST_BROWSER") == "disabled":
         raise RuntimeError("Chromium 已被 PLAYTEST_BROWSER=disabled 禁用")
-    if _shared["browser"] is not None and not _shared["browser"].is_connected():
-        # 崩掉的 Chromium 留在缓存里 = 之后每一次请求都必红，而且再也起不来。
+    if _shared["browser"] is not None and (
+        not _shared["browser"].is_connected() or _shared["headless"] != headless
+        or _shared["sandboxed"] != sandboxed
+    ):
         shutdown_browser()
-    if _shared["browser"] is None or _shared["headless"] != headless:
+    if _shared["browser"] is None:
         _shared["pw"] = sync_playwright().start()
+        args = ["--disable-gpu", "--mute-audio"]
+        if sandboxed:
+            args.extend(["--host-resolver-rules=MAP * ~NOTFOUND",
+                         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+        else:
+            args.append("--no-sandbox")
         launch_kwargs: dict[str, Any] = {
-            "headless": headless,
-            "args": ["--disable-gpu", "--mute-audio", "--no-sandbox"],
+            "headless": headless, "chromium_sandbox": sandboxed, "args": args,
         }
         exe = resolve_browser()
         if exe:
             launch_kwargs["executable_path"] = exe
-        _shared["browser"] = _shared["pw"].chromium.launch(**launch_kwargs)
+        try:
+            _shared["browser"] = _shared["pw"].chromium.launch(**launch_kwargs)
+        except PlaywrightError:
+            shutdown_browser()
+            raise
         _shared["headless"] = headless
+        _shared["sandboxed"] = sandboxed
     return _shared["browser"]
 
 
@@ -198,6 +239,7 @@ class BrowserEnv:
         settle_step: int = 4,
         settle_rounds: int = 4,
         settle_poll_ms: int = 90,
+        sandboxed: bool = False,
     ) -> None:
         self.game_url = game_url
         self.headless = headless
@@ -209,6 +251,7 @@ class BrowserEnv:
         # 两者互斥由调用方保证：拿着镜像还去录，录到的就是空包。
         self.har_path = har_path
         self.offline = offline
+        self.sandboxed = sandboxed
         self.quiescence = quiescence
         self.settle_step = settle_step
         self.settle_rounds = settle_rounds
@@ -240,8 +283,10 @@ class BrowserEnv:
     def start(self) -> Snapshot:
         if self.page is not None:
             return self.read()
-        self._browser = shared_browser(self.headless)
+        self._browser = shared_browser(self.headless, sandboxed=self.sandboxed)
         ctx_kwargs: dict[str, Any] = {"viewport": {"width": self.viewport[0], "height": self.viewport[1]}}
+        if self.sandboxed:
+            ctx_kwargs.update(offline=True, service_workers="block", accept_downloads=False)
         if self.har_path:
             ctx_kwargs["record_har_path"] = str(self.har_path)
             ctx_kwargs["record_har_content"] = "embed"

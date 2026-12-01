@@ -81,7 +81,8 @@ window.__GSPP__.register({
 
 ### B. 游戏在 iframe 里
 
-把 URL 指向**内层 frame** 的地址。跨域 iframe 目前不支持（探针注入不了进去）。
+把 URL 指向**内层 frame** 的地址。跨源 iframe 需要离线镜像能定位真实入口；平台壳 URL
+可能只测到壳。形态与限制见 [`docs/offline-capture.md`](offline-capture.md)。
 
 ### C. 游戏是 Phaser / Pixi / Unity WebGL
 
@@ -89,6 +90,22 @@ window.__GSPP__.register({
   兜底模式靠像素指纹，能用但判不了软锁。
 - **Unity WebGL**：状态在 wasm 里，DOM 兜底基本看不到东西。
   需要走注册模式并在 `apply` 里调你暴露的 `SendMessage` / JS 插件接口。
+
+## 报告证据：模型引用也要能核对
+
+进入报告正文的每条建议必须带 `source` 或 `behavior` 证据。`source` 使用仓内相对路径、
+1-based 闭区间行号与逐字完整行摘录；`behavior` 使用 1-based 实际录制步骤范围、连续动作轨迹和
+`changed / unchanged` 前后哈希关系。证据必须在真正送入模型 prompt 的源码或动作上下文中。
+
+校验只证明引用存在且一致，不证明建议主观上一定正确。非法建议整条丢弃，不进入正文；
+报告披露拒绝数量与稳定原因码。逻辑回归跑 `PYTHONUTF8=1 python tests/m11_evidence.py`，
+分析器接线回归跑 `PYTHONUTF8=1 python tests/m10_analyze.py`。
+
+## 上传与公开试玩边界
+
+公开上传试玩要求 **Linux + seccomp 网络隔离**；非 Linux 只能绑定回环地址。Windows Job Object
+约束本机进程，不能替代 Linux 公开部署边界。目标 Linux 的精确字节复验必须绑定到当次冻结
+候选的容器证据；当前候选未完成该复验前，不宣称已经公开上线。
 
 ## 接完之后
 
@@ -109,6 +126,6 @@ CI 里那一步是这套东西最实用的地方 —— 复现包不再是一份
 - [ ] `actions()` 的 `name` 稳定，不随界面文案改动而变
 - [ ] `apply()` 是幂等安全的（重复调用不会把游戏弄坏）
 - [ ] 有 `isOver` / `isWin`（否则软锁类判据全部失效）
-- [ ] 有单调递增字段时**必须**有 `key()`
+- [ ] 有影响状态转移的递增字段（如 cooldown）时，`key()` 已纳入它；纯记账字段可省略
 - [ ] `key()` 里**没有漏掉任何影响转移的字段**（漏了会报出错误的缺陷类型，不是少报）
 - [ ] 跑一次 `scan`，确认初始状态哈希在你机器上重跑两次一致

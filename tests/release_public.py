@@ -20,6 +20,10 @@ from typing import Any
 from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.certify import source_digest
+from tools.public_smoke import health_check
+
 OUT = ROOT / "out" / "release_public" / (
     datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
 )
@@ -31,12 +35,33 @@ REQUIRED_CONFIG = (
     "PLAYTEST_PUBLIC_MODEL_DISABLED_URL",
     "PLAYTEST_PUBLIC_BROWSER_DISABLED_URL",
 )
-BUTTONS = ("① 开始试玩", "② 一键复现", "③ 自动修复")
+BUTTONS = ("开始分析", "复现", "修复")
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
     RESULTS.append({"label": label, "ok": bool(ok), "detail": detail})
     print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f"  [{detail[:300]}]" if detail else ""), flush=True)
+
+
+def verify_public_health(
+    url: str,
+    label: str,
+    expected_digest: str,
+    expected_model: str | None = None,
+) -> bool:
+    status, payload, error = health_check(url, timeout_s=90)
+    if status != 200 or payload is None:
+        check(f"{label} /healthz HTTP 200 且 schema 有效", False,
+              error or f"status={status}")
+        return False
+    check(f"{label} /healthz HTTP 200 且 schema 有效", True, f"status={status}")
+    digest_ok = payload["digest"] == expected_digest
+    check(f"{label} 公开字节摘要等于匿名 clone", digest_ok,
+          f"expected={expected_digest[:16]} actual={payload['digest'][:16]}")
+    model_ok = expected_model is None or payload["model"] == expected_model
+    check(f"{label} 模型状态符合实例配置", model_ok,
+          f"expected={expected_model or 'configured/degraded'} actual={payload['model']}")
+    return digest_ok and model_ok
 
 
 def sanitized_env() -> dict[str, str]:
@@ -226,21 +251,24 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
         seed.fill("20261106")
         seed.press("Tab")
 
-        scope.get_by_role("button", name="① 开始试玩", exact=True).click()
-        scan_text = wait_body(scope, ("本局结论", "运行出错"))
+        chat = scope.locator("#chat-input textarea")
+        chat.fill("分析当前游戏")
+        chat.press("Enter")
+        scan_text = wait_body(scope, ("AI 体检报告", "运行出错"))
         page.screenshot(path=str(OUT / "public-normal-scan.png"), full_page=True)
-        check("公开试玩返回真实缺陷而非静默", "本局结论" in scan_text and "运行出错" not in scan_text,
-              scan_text[scan_text.find("本局结论"):][:260] if "本局结论" in scan_text else scan_text[-260:])
+        check("公开试玩返回真实缺陷而非静默", "AI 体检报告" in scan_text and "运行出错" not in scan_text,
+              scan_text[scan_text.find("AI 体检报告"):][:260] if "AI 体检报告" in scan_text else scan_text[-260:])
 
         open_tab(scope, "复现包")
-        scope.get_by_role("button", name="② 一键复现", exact=True).click()
+        scope.get_by_role("button", name="复现", exact=True).click()
         replay_text = wait_body(scope, ("回放校验：", "运行出错"))
         page.screenshot(path=str(OUT / "public-normal-replay.png"), full_page=True)
         check("公开一键复现逐帧通过",
               "回放校验：通过" in replay_text and "bit_reproducible" in replay_text, replay_text[:260])
 
         open_tab(scope, "修复补丁")
-        scope.get_by_role("button", name="③ 自动修复", exact=True).click()
+        scope.get_by_role("button", name="修复", exact=True).click()
+        scope.get_by_role("button", name="批准补丁", exact=True).click()
         fix_text = wait_body(scope, ("修复结果：", "运行出错"), timeout_s=420)
         page.screenshot(path=str(OUT / "public-normal-fix.png"), full_page=True)
         check("公开修复显示红转绿并标明补丁来源",
@@ -270,11 +298,16 @@ def verify_browser_degraded(browser: Any, url: str, needles: list[str]) -> None:
         landing = body_text(scope)
         missing = [needle for needle in needles if needle not in landing]
         check("Chromium 禁用实例仍展示封存台账", not missing, "缺：" + repr(missing))
-        scope.get_by_role("button", name="① 开始试玩", exact=True).click()
+        chat = scope.locator("#chat-input textarea")
+        chat.fill("分析当前游戏")
+        chat.press("Enter")
         failed = wait_body(scope, ("运行出错",), timeout_s=180)
         page.screenshot(path=str(OUT / "public-browser-disabled-scan.png"), full_page=True)
+        verdict_count = scope.locator(".rail-right > .panel").filter(
+            has_text="本局结论").count()
         check("Chromium 禁用实例明确报运行层且不冒充实时成功",
-              "运行出错" in failed and "PLAYTEST_BROWSER=disabled" in failed and "本局结论" not in failed,
+              "运行出错" in failed and "PLAYTEST_BROWSER=disabled" in failed
+              and verdict_count == 0,
               failed[failed.find("运行出错"):][:240])
     finally:
         page.close()
@@ -324,6 +357,21 @@ def main() -> int:
             finish()
             return 1
         needles = static_evidence_needles(clone)
+        expected_digest = source_digest(clone)
+        health_results = (
+            verify_public_health(os.environ["PLAYTEST_PUBLIC_URL"], "正常实例", expected_digest),
+            verify_public_health(
+                os.environ["PLAYTEST_PUBLIC_MODEL_DISABLED_URL"], "模型禁用实例",
+                expected_digest, expected_model="degraded",
+            ),
+            verify_public_health(
+                os.environ["PLAYTEST_PUBLIC_BROWSER_DISABLED_URL"], "浏览器禁用实例",
+                expected_digest,
+            ),
+        )
+        if not all(health_results):
+            finish()
+            return 1
         try:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(

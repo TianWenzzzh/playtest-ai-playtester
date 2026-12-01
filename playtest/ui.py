@@ -9,25 +9,230 @@
 """
 from __future__ import annotations
 
+import hashlib
+import html
+import inspect
 import json
 import pathlib
+import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+import uuid
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import gradio as gr
 
-from .agent import POLICIES, run_episode, verify_pack
-from .fixer import LLMProposer, ManualProposer, fix
+from . import __version__
+from .agent import POLICIES, episode_from_snapshot, episode_snapshot, run_episode, verify_pack
+from .approvals import (
+    ApprovalToken,
+    consume_approval,
+    evaluate_risk,
+    issue_approval,
+    verify_approval,
+)
+from .export import write_export
+from .fixer import LLMProposer, ManualProposer, PatchRejected, fix, stage_sources
+from .issues import render_issue, write_issue
 from .llm import LLMClient
+from .memory import EvidenceMemory, TraceLog
+from .runs import RunEvent, RunStore
+from .runtime import AgentRuntime, DigestDrift, NodeSpec, RuntimeStore, TaskGraph, ToolRegistry
 from .trace import PackValidationError, pack_id, save_pack, validate_pack
+from .upload import (ZIP_LIMIT, UploadError, WorkerCancelled, browser_failure_kind, entry_point,
+                     fetch_public_html, run_upload_trial, stage_upload)
+from tools.certify import source_digest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GAMES_DIR = ROOT / "games"
 WORK = ROOT / "out" / "ui"
+_RUN_STORE = RunStore(WORK / "runs.sqlite3")
+_RUNTIME_STORE = RuntimeStore(WORK / "runtime.sqlite3")
+_MEMORY = EvidenceMemory(WORK / "memory.sqlite3")
+_TRACE = TraceLog(WORK / "trace.sqlite3")
 
 # 2 vCPU 上同时开两个 Chromium 会互相拖慢甚至超时；宁可排队。
 _BROWSER_SLOT = threading.Semaphore(1)
+_CHAT_TASK_LOCK = threading.Lock()
+_CHAT_STATE_LOCK = threading.RLock()
+_CHAT_PUBLISH_LOCKS: dict[str, threading.Lock] = {}
+_CHAT_PUBLISH_HOLDS: dict[str, int] = {}
+_CHAT_ACTIVE_HISTORIES: dict[str, list] = {}
+_CHAT_ACTIVE_EVENTS: dict[str, queue.Queue] = {}
+_CHAT_CANONICAL_HISTORIES: OrderedDict[str, list] = OrderedDict()
+_CHAT_OUTPUT_EPOCHS: dict[str, int] = {}
+_CHAT_CANONICAL_SESSION_LIMIT = 128
+_CHAT_CANONICAL_MESSAGE_LIMIT = 400
+_CHAT_HEARTBEAT_SECONDS = 10
+_LAST_PACK_PATH: str | None = None
+_CHAT_TASK_OWNER: str | None = None
+_CHAT_TASK_WORKER: threading.Thread | None = None
+_CHAT_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+def cancel_chat(request: gr.Request | None = None) -> None:
+    # 优先只取消当前 session；若 Gradio 没注入 Request，才退化为取消全部。
+    session = getattr(request, "session_hash", None)
+    with _CHAT_STATE_LOCK:
+        events = ([_CHAT_CANCEL_EVENTS[session]] if session in _CHAT_CANCEL_EVENTS
+                  else list(_CHAT_CANCEL_EVENTS.values()))
+    for event in events:
+        event.set()
+
+
+def _store_canonical_history(chat_id: str, history: list) -> None:
+    with _CHAT_STATE_LOCK:
+        _CHAT_CANONICAL_HISTORIES[chat_id] = list(history[-_CHAT_CANONICAL_MESSAGE_LIMIT:])
+        _CHAT_CANONICAL_HISTORIES.move_to_end(chat_id)
+        while len(_CHAT_CANONICAL_HISTORIES) > _CHAT_CANONICAL_SESSION_LIMIT:
+            evicted, _ = _CHAT_CANONICAL_HISTORIES.popitem(last=False)
+            if evicted not in _CHAT_ACTIVE_HISTORIES and not _CHAT_PUBLISH_HOLDS.get(evicted):
+                _CHAT_OUTPUT_EPOCHS.pop(evicted, None)
+                _CHAT_PUBLISH_LOCKS.pop(evicted, None)
+
+
+@contextmanager
+def _chat_publish_lock(chat_id: str):
+    with _CHAT_STATE_LOCK:
+        lock = _CHAT_PUBLISH_LOCKS.get(chat_id)
+        if lock is None:
+            lock = threading.Lock()
+            _CHAT_PUBLISH_LOCKS[chat_id] = lock
+        _CHAT_PUBLISH_HOLDS[chat_id] = _CHAT_PUBLISH_HOLDS.get(chat_id, 0) + 1
+    try:
+        with lock:
+            yield
+    finally:
+        with _CHAT_STATE_LOCK:
+            remaining = _CHAT_PUBLISH_HOLDS[chat_id] - 1
+            if remaining:
+                _CHAT_PUBLISH_HOLDS[chat_id] = remaining
+            else:
+                _CHAT_PUBLISH_HOLDS.pop(chat_id, None)
+                if chat_id not in _CHAT_CANONICAL_HISTORIES and chat_id not in _CHAT_ACTIVE_HISTORIES:
+                    _CHAT_OUTPUT_EPOCHS.pop(chat_id, None)
+                    _CHAT_PUBLISH_LOCKS.pop(chat_id, None)
+
+
+_CHAT_STREAM_THREAD = threading.Thread
+_CHAT_JOB_QUEUE = queue.Queue
+
+
+class _ThreadAffineIterator:
+    def __init__(self, generator, cancel_event):
+        self._generator = generator
+        self._cancel_event = cancel_event
+        self._jobs = _CHAT_JOB_QUEUE()
+        self._done = threading.Event()
+        self._stopped = threading.Condition()
+        self._call_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._thread = _CHAT_STREAM_THREAD(target=self._run, daemon=True, name="chat-stream")
+        self._thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                method, future, args = self._jobs.get()
+                if method is None:
+                    return
+                try:
+                    future.set_result(getattr(self._generator, method)(*args))
+                    with self._stopped:
+                        self._stopped.notify_all()
+                    if method == "close":
+                        return
+                except BaseException as exc:
+                    future.set_exception(exc)
+                    with self._stopped:
+                        self._stopped.notify_all()
+                    if method == "__next__":
+                        return
+                    if method == "throw" and inspect.getgeneratorstate(self._generator) == inspect.GEN_CLOSED:
+                        return
+                    if method == "close":
+                        return
+        finally:
+            self._done.set()
+            with self._stopped:
+                self._stopped.notify_all()
+
+    def _call(self, method):
+        future = Future()
+        self._jobs.put((method, future, ()))
+        return future.result()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        with self._call_lock:
+            if self._closed or self._done.is_set():
+                raise StopIteration
+            try:
+                result = self._call("__next__")
+            except StopIteration:
+                self._closed = True
+                raise
+            if self._closed:
+                raise StopIteration
+            return result
+
+    def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._cancel_event.set()
+            if self._done.is_set():
+                return
+            future = Future()
+            self._jobs.put(("close", future, ()))
+            if self._call_lock.acquire(blocking=False):
+                try:
+                    with self._stopped:
+                        while not future.done() and not self._done.is_set():
+                            self._stopped.wait(timeout=0.1)
+                        if future.done():
+                            future.result()
+                finally:
+                    self._call_lock.release()
+
+    def throw(self, typ, val=None, tb=None):
+        with self._call_lock:
+            if self._closed or self._done.is_set():
+                raise typ(val)
+            future = Future()
+            self._jobs.put(("throw", future, (typ, val, tb)))
+            return future.result()
+
+
+def _thread_affine(generator_fn):
+    def build(*args, **kwargs):
+        cancel_event = threading.Event()
+        generator = generator_fn(*args, **kwargs, _stream_cancel=cancel_event)
+        return _ThreadAffineIterator(generator, cancel_event)
+    return build
+
+
+_CLEAR_CHAT_INPUT_JS = """(text, game, file, url, history, state, arm, policy, seed) => {
+    const inputs = [text, game, file, url, history, state, arm, policy, seed];
+    const root = document.querySelector('#chat-input');
+    const field = root && root.querySelector('textarea, input');
+    if (!field) return inputs;
+    const proto = field.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(field, '');
+    field.dispatchEvent(new Event('input', {bubbles: true}));
+    field.dispatchEvent(new Event('change', {bubbles: true}));
+    return inputs;
+}"""
 
 # 🔴 Playwright 同步对象绑线程（实测：换线程复用直接 greenlet "Cannot switch to a different thread"），
 # 而 Gradio 每个事件都丢给一个新的 anyio worker 线程 —— 于是"第二次点击就崩"。
@@ -185,7 +390,7 @@ def _static_evidence() -> str:
     )
 
 
-def do_scan(game: str, arm: str, policy: str, seed: float) -> tuple[str, str, str, str, str | None]:
+def do_scan(game: str, arm: str, policy: str, seed: float, progress=None) -> tuple[str, str, str, str, str | None]:
     if not _BROWSER_SLOT.acquire(timeout=90):
         return ("⏳ 前面还有任务在跑（2 vCPU 只允许一个浏览器），请稍后重试。", "", "", "", None)
     try:
@@ -194,7 +399,7 @@ def do_scan(game: str, arm: str, policy: str, seed: float) -> tuple[str, str, st
         kw: dict[str, Any] = {"seed": int(seed)}
         if policy in ("llm", "llm_memory"):
             kw.update({"client": _client, "memory": policy == "llm_memory"})
-        res = _pw(run_episode, url, int(seed), cls(**kw), max_steps=40)
+        res = _pw(run_episode, url, int(seed), cls(**kw), max_steps=40, progress=progress)
 
         if res.error:
             return f"❌ 运行出错：`{res.error}`", "", "", "", None
@@ -226,21 +431,24 @@ def do_scan(game: str, arm: str, policy: str, seed: float) -> tuple[str, str, st
             stream = f"{res.render_note}\n\n{stream}"
 
         WORK.mkdir(parents=True, exist_ok=True)
-        path = save_pack(res.pack, WORK / f"{game}-{int(seed)}-{pack_id(res.pack)}.json")
+        path = save_pack(res.pack, WORK / "packs" / f"{game}-{int(seed)}-{pack_id(res.pack)}.json")
         return frame_html, verdict, _state_table(d.get("detail", {}).get("state", {})), stream, str(path)
     finally:
         _BROWSER_SLOT.release()
 
 
-def _note_json(reason: str) -> str:
+def _note_json(reason: str, **fields) -> str:
     """🔴 gr.JSON 拿到空串会自己抛 "Invalid JSON string"（实测：评委不按顺序点就看见一屏红）。
     所有"这一步没做"的分支都要回一份能渲染的 JSON。"""
-    return json.dumps({"skipped": True, "reason": reason}, ensure_ascii=False, indent=2)
+    payload = {"skipped": True, "reason": reason, **fields}
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def do_replay(pack_path: str | None, pasted: str) -> tuple[str, str]:
     src = pack_path if pack_path and pathlib.Path(pack_path).exists() else None
     if not src and pasted.strip():
+        if len(pasted.encode("utf-8")) > 1_000_000:
+            return ("粘贴的复现包 JSON 超过 1MB，已拒绝。", _note_json("复现包 JSON 超过 1MB"))
         WORK.mkdir(parents=True, exist_ok=True)
         src = str(WORK / "pasted.json")
         pathlib.Path(src).write_text(pasted, encoding="utf-8")
@@ -255,6 +463,20 @@ def do_replay(pack_path: str | None, pasted: str) -> tuple[str, str]:
     except PackValidationError as exc:
         return (f"复现包结构不完整：`{exc}`", _note_json(f"复现包结构不完整：{exc}"))
 
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+
+    try:
+        parsed = urlsplit(pack["game"]["url"])
+        if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
+            raise ValueError
+        target = pathlib.Path(url2pathname(parsed.path)).resolve()
+        if not target.is_relative_to(GAMES_DIR.resolve()) or not target.is_file():
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        return ("复现包 URL 不在演示游戏目录中，已拒绝；公开页面只回放随应用发布的游戏。",
+                _note_json("复现包 URL 不在演示游戏目录中"))
+
     if not _BROWSER_SLOT.acquire(timeout=90):
         return ("⏳ 浏览器槽位被占用，请稍后重试。", _note_json("浏览器槽位被占用"))
     try:
@@ -263,7 +485,14 @@ def do_replay(pack_path: str | None, pasted: str) -> tuple[str, str]:
         _BROWSER_SLOT.release()
 
     ok = v["replayed"]
-    head = ("## 回放校验：**通过** ✅\n\n" if ok else "## 回放校验：**不一致** 🔴\n\n")
+    if v.get("timed_out"):
+        head = (f"## 回放校验：**超时** ⏳\n\n"
+                f"回放超过 {v.get('timeout_seconds')} 秒预算，动作循环已停止；"
+                "初始化或单步调用可能超过该预算，这份记录未完成验证。\n\n")
+    elif ok:
+        head = "## 回放校验：**通过** ✅\n\n"
+    else:
+        head = "## 回放校验：**不一致** 🔴\n\n"
     plain = ("> 💡 **人话版**：新开一个浏览器重跑，游戏逐帧走出一模一样的过程——"
              "这个 bug 铁证如山，拿这份记录谁都能重现。\n\n" if ok else
              "> 💡 **人话版**：这次重跑和原来对不上，这份记录不能当证据。\n\n")
@@ -280,52 +509,589 @@ def do_replay(pack_path: str | None, pasted: str) -> tuple[str, str]:
     return (head + detail, json.dumps(v, ensure_ascii=False, indent=2))
 
 
-def do_fix(game: str, pack_path: str | None, old: str, new: str) -> tuple[str, str]:
-    if not pack_path or not pathlib.Path(pack_path).exists():
-        return ("先跑一次试玩拿到复现包。", _note_json("还没有复现包"))
-    if not old or not new:
-        return ("补丁的 old / new 都不能为空 —— 空补丁永远不会改变判据。",
-                _note_json("补丁两端都不能为空"))
-
+def _pack_belongs_to_game(game: str, pack: dict) -> bool:
+    expected = urlsplit(url_for(game, ""))
     try:
-        pack = json.loads(pathlib.Path(pack_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return (f"复现包读不出来：`{exc}`", _note_json(f"复现包读不出来：{exc}"))
+        actual = urlsplit(pack["game"]["url"])
+    except ValueError:
+        return False
+    return (actual.scheme, actual.netloc, actual.path) == \
+        (expected.scheme, expected.netloc, expected.path)
+
+
+def _read_fix_pack(pack_path: str, game: str | None = None) -> tuple[dict | None, bytes, str | None]:
+    try:
+        raw = pathlib.Path(pack_path).read_bytes()
+        pack = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, b"", f"复现包读不出来：`{exc}`"
     try:
         validate_pack(pack)
     except PackValidationError as exc:
-        return (f"复现包结构不完整：`{exc}`", _note_json(f"复现包结构不完整：{exc}"))
+        return None, raw, f"复现包结构不完整：`{exc}`"
+    if game is not None and not _pack_belongs_to_game(game, pack):
+        return None, raw, "复现包不属于当前选择的游戏，请重新分析后再修复。"
+    return pack, raw, None
 
-    proposer_name = "manual"
-    proposer: Any = ManualProposer({"path": "index.html", "old": old, "new": new})
-    if _client.cfg.available():
-        proposer = LLMProposer(_client)
-        proposer_name = "llm"
 
+def _fix_approval_context(game: str, pack: dict, pack_bytes: bytes) -> dict[str, str]:
+    return {
+        "pack_id": pack_id(pack),
+        "pack_sha256": hashlib.sha256(pack_bytes).hexdigest(),
+        "source_digest": source_digest(GAMES_DIR / game),
+    }
+
+
+def _fix_payload(value: str | dict | None) -> dict | None:
+    if not value:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(value, dict):
+        return None
+    if value.get("skipped") and not value.get("counts_as_attempt"):
+        return None
+    return value
+
+
+def _matching_fix_payload(value: str | dict | None, context: dict[str, str]) -> dict | None:
+    payload = _fix_payload(value)
+    if payload is None or any(payload.get(key) != expected for key, expected in context.items()):
+        return None
+    return payload
+
+
+def _fix_history(payload: dict | None) -> list[dict]:
+    if payload is None:
+        return []
+    history = payload.get("history")
+    current = {key: value for key, value in payload.items() if key != "history"}
+    if isinstance(history, list):
+        return [item for item in history if isinstance(item, dict)] + [current]
+    return [current]
+
+
+def _fix_feedback(payload: dict | None) -> dict | None:
+    if payload is None or payload.get("ok"):
+        return None
+    if payload.get("skipped") and not payload.get("counts_as_attempt"):
+        return None
+    patch = payload.get("patch") or {}
+    return {
+        "attempt": len(_fix_history(payload)),
+        "skipped": bool(payload.get("skipped")),
+        "counts_as_attempt": bool(payload.get("counts_as_attempt")),
+        "retryable": bool(payload.get("retryable")),
+        "error_code": payload.get("error_code") or (
+            payload.get("reason") if payload.get("skipped") else None),
+        "defect_after": payload.get("defect_after"),
+        "regression": payload.get("regression") or {},
+        "patch": {key: patch.get(key) for key in ("path", "old", "new", "explanation")},
+        "cost": payload.get("cost") or {},
+        "attempts": payload.get("attempts") or [],
+        "notes": payload.get("notes") or [],
+    }
+
+
+def _render_fix_history(history: list[dict]) -> str:
+    blocks: list[str] = []
+    for number, item in enumerate(history, 1):
+        patch = item.get("patch") or {}
+        skipped = bool(item.get("skipped"))
+        if skipped:
+            after = item.get("error_code") or item.get("reason") or "未验证"
+            result = "执行失败（已计次）" if item.get("counts_as_attempt") else "跳过（不计次）"
+        elif item.get("defect_check") == "inconclusive":
+            after = f"不可判定：{item.get('defect_check_reason') or '原因未记录'}"
+            result = "未通过"
+        else:
+            after = ((item.get("defect_after") or {}).get("kind")
+                     or ("不再开火" if item.get("defect_check") == "clear" else "未验证"))
+            result = "红转绿" if item.get("ok") else "未通过"
+        blocks.append(
+            f"## 第 {number} 次执行反馈\n\n"
+            f"- 结果：{result}\n"
+            f"- 修复后判据：`{after}`\n"
+            f"- 回归：`{json.dumps(item.get('regression') or {}, ensure_ascii=False)}`\n"
+            f"- 备注：{'；'.join(item.get('notes') or []) or '无'}"
+        )
+        if patch.get("old") is not None and patch.get("new") is not None:
+            blocks.append(
+                f"\n```diff\n- {str(patch.get('old'))[:400]}"
+                f"\n+ {str(patch.get('new'))[:400]}\n```"
+            )
+    return "\n\n".join(blocks)
+
+
+def _do_fix(game: str, pack_path: str | None, approval: ApprovalToken | None) -> tuple[str, str]:
+    started = time.monotonic()
+    if not pack_path or not pathlib.Path(pack_path).exists():
+        return ("先跑一次试玩拿到复现包。", _note_json(
+            "还没有复现包", counts_as_attempt=False, retryable=True))
+
+    _, _, error = _read_fix_pack(pack_path, game)
+    if error:
+        return (error, _note_json(error, counts_as_attempt=False, retryable=True))
+    if not isinstance(approval, ApprovalToken):
+        return ("❌ 没有已批准的补丁令牌。", _note_json(
+            "补丁尚未审批", counts_as_attempt=False, retryable=True))
     if not _BROWSER_SLOT.acquire(timeout=120):
-        return ("⏳ 浏览器槽位被占用。", _note_json("浏览器槽位被占用"))
+        return ("⏳ 浏览器槽位被占用。", _note_json(
+            "浏览器槽位被占用", counts_as_attempt=False, retryable=True))
     try:
-        res = _pw(fix, GAMES_DIR / game, pack, proposer, WORK / "fix")
+        pack, pack_bytes, error = _read_fix_pack(pack_path, game)
+        if error:
+            return (error, _note_json(error, counts_as_attempt=False, retryable=True))
+        context = _fix_approval_context(game, pack, pack_bytes)
+        approved_patch = {"path": approval.path, "old": approval.old, "new": approval.new}
+        if context["source_digest"] != approval.source_digest:
+            return (
+                "❌ 源码在修复执行前发生变化，本次结果作废。",
+                _note_json(
+                    "源码在修复执行前发生变化", counts_as_attempt=True,
+                    retryable=False, error_code="source_digest_drift",
+                    patch=approved_patch,
+                    notes=["源码在修复执行前发生变化"], **context),
+            )
+        if not verify_approval(
+            approval,
+            path=approval.path,
+            old=approval.old,
+            new=approval.new,
+            proposer=approval.proposer,
+            risk=approval.risk,
+            **context,
+        ):
+            return (
+                "❌ 审批令牌与当前复现包、源码或补丁内容不一致，未执行补丁。",
+                _note_json("审批上下文已变化或令牌无效", counts_as_attempt=False,
+                           retryable=True, **context),
+            )
+
+        proposer = ManualProposer({
+            "path": approval.path,
+            "old": approval.old,
+            "new": approval.new,
+            "proposer": approval.proposer,
+        })
+        try:
+            res = _pw(fix, GAMES_DIR / game, pack, proposer, WORK / "fix",
+                      expected_source_digest=approval.source_digest)
+        except PatchRejected as exc:
+            patch = {**approved_patch, **{
+                key: value for key, value in exc.patch.items()
+                if key in ("path", "old", "new", "explanation")
+            }}
+            return (
+                f"❌ 补丁执行前校验失败：`{exc.code}`。",
+                _note_json(
+                    exc.code, counts_as_attempt=True, retryable=False,
+                    error_code=exc.code, patch=patch,
+                    attempts=[attempt.to_json() for attempt in exc.attempts],
+                    notes=[f"补丁执行前校验失败：{exc.code}"], **context),
+            )
+        except Exception as exc:
+            return (
+                "❌ 修复执行异常，本次结果作废；原始异常未写入证据。",
+                _note_json(
+                    "修复执行异常", counts_as_attempt=True, retryable=False,
+                    error_code="execution_error", patch=approved_patch,
+                    attempts=[attempt.to_json() for attempt in getattr(exc, "attempts", [])],
+                    notes=["修复执行异常，未产生可采信结论"], **context),
+            )
+        if source_digest(GAMES_DIR / game) != approval.source_digest:
+            return (
+                "❌ 源码在修复验证期间发生变化，本次结果作废。",
+                _note_json(
+                    "源码在修复验证期间发生变化", counts_as_attempt=True,
+                    retryable=False, error_code="source_digest_drift",
+                    patch=approved_patch,
+                    attempts=[attempt.to_json() for attempt in res.attempts],
+                    notes=["源码在修复验证期间发生变化"], **context),
+            )
     finally:
         _BROWSER_SLOT.release()
 
-    origin = "模型生成" if proposer_name == "llm" else "**人工提供**（本次只验证闭环机器，不代表模型的修复能力）"
-    plain = ("> 💡 **人话版**：补丁打上去后，原来那个 bug 消失了（红转绿），"
-             "而且换别的玩法重测也没把别处改坏。\n\n" if res.ok else
-             "> 💡 **人话版**：补丁打上去后 bug 还在（仍然红），需要再想办法。\n\n")
+    origin = {
+        "llm": "模型生成",
+        "memory": "证据记忆（上次同缺陷补丁，本次重新复验）",
+    }.get(approval.proposer,
+          "**人工提供**（本次只验证闭环机器，不代表模型的修复能力）")
+    after_kind = (res.defect_after or {}).get("kind")
+    if res.ok:
+        title = "红转绿 ✅"
+        plain = ("> 💡 **人话版**：补丁打上去后，原来那个 bug 消失了（红转绿），"
+                 "而且换别的玩法重测也没把别处改坏。\n\n")
+    elif res.defect_check == "inconclusive":
+        title = "不可判定"
+        plain = "> 💡 **人话版**：这次没有测得可靠结论，不能把「没测到」当成「修好了」。\n\n"
+    elif res.defect_check == "clear" and not after_kind:
+        title = "回归破坏 🔴"
+        plain = ("> 💡 **人话版**：原来那个 bug 已经不再出现，但其余种子跑出了新缺陷或崩溃，"
+                 "所以不能算修好了。\n\n")
+    else:
+        title = "仍然红 🔴"
+        plain = "> 💡 **人话版**：补丁打上去后 bug 还在（仍然红），需要再想办法。\n\n"
+    if res.defect_check == "inconclusive":
+        after = f"不可判定：{res.defect_check_reason or '原因未记录'}"
+    else:
+        after = after_kind or "不再开火"
     md = [
-        f"## 修复结果：{'红转绿 ✅' if res.ok else '仍然红 🔴'}",
+        f"## 修复结果：{title}",
         plain,
         f"- 补丁来源：{origin}",
         f"- 修复前判据：`{(res.defect_before or {}).get('kind')}`",
-        f"- 修复后判据：`{(res.defect_after or {}).get('kind') if res.defect_after else '不再开火'}`",
+        f"- 修复后判据：`{after}`",
         f"- 回归（其余种子）：`{json.dumps(res.regression, ensure_ascii=False)}`",
     ]
     if res.patch:
         md.append("\n**diff**\n```diff\n- " + str(res.patch.get("old", ""))[:400] +
                   "\n+ " + str(res.patch.get("new", ""))[:400] + "\n```")
     md.append("\n" + "\n".join(f"- 备注：{n}" for n in res.notes))
-    return ("\n".join(md), json.dumps(res.to_json(), ensure_ascii=False, indent=2))
+    payload = res.to_json()
+    payload.update(context)
+    cost = res.attempts[-1].cost if res.attempts else {}
+    _MEMORY.record(
+        source_digest=context["source_digest"], pack_id=context["pack_id"],
+        defect_signature=str((pack.get("defect") or {}).get("signature") or ""),
+        tool_version=__version__,
+        patch={key: res.patch.get(key) for key in ("path", "old", "new", "explanation")},
+        ok=bool(res.ok), defect_check=res.defect_check, regression=res.regression,
+        notes=list(res.notes), cost=cost)
+    return ("\n".join(md), json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def do_fix(game: str, pack_path: str | None, approval: ApprovalToken | None) -> tuple[str, str]:
+    started = time.monotonic()
+    md, payload = _do_fix(game, pack_path, approval)
+    data = json.loads(payload)
+    if data.get("pack_id"):
+        run_id = str(data["pack_id"])
+    elif not pack_path or not pathlib.Path(pack_path).exists():
+        run_id = "fix:missing-pack"
+    else:
+        run_id = "fix:" + hashlib.sha256(str(pack_path).encode("utf-8")).hexdigest()[:16]
+    attempts = data.get("attempts") or []
+    cost = attempts[-1].get("cost") or {} if attempts else {}
+    _TRACE.record(
+        run_id=run_id,
+        tool="fix",
+        inputs={"game": game, "path": getattr(approval, "path", None),
+                "proposer": getattr(approval, "proposer", None)},
+        output={"reason": data.get("reason"), "ok": data.get("ok"),
+                "counts_as_attempt": data.get("counts_as_attempt"),
+                "retryable": data.get("retryable"), "error_code": data.get("error_code"),
+                "defect_check": data.get("defect_check"), "regression": data.get("regression")},
+        cost=cost,
+        wall_ms=int((time.monotonic() - started) * 1000),
+    )
+    return md, payload
+
+
+def propose_fix(game: str, pack_path: str | None, old_text: str, new_text: str,
+                previous_fix: str | dict | None = None,
+                request: gr.Request | None = None):
+    slot = _fix_slot_key(pack_path)
+    session = getattr(request, "session_hash", None)
+    generation = _fix_generation(slot, session)
+
+    def is_stale() -> bool:
+        return _fix_generation(slot, session) != generation
+
+    def commit(result):
+        with _FIX_OUTPUT_LOCK:
+            return (gr.skip(),) * 4 if is_stale() else result
+
+    if not pack_path or not pathlib.Path(pack_path).exists():
+        return commit(("请先完成一次分析并生成复现包。", None,
+                        gr.update(interactive=False), gr.update(interactive=False)))
+    pack, pack_bytes, error = _read_fix_pack(pack_path, game)
+    if error:
+        return commit((error, None, gr.update(interactive=False), gr.update(interactive=False)))
+    context = _fix_approval_context(game, pack, pack_bytes)
+    previous = _matching_fix_payload(previous_fix, context)
+    history = _fix_history(previous)
+    server_attempts = _fix_attempt_count(_fix_attempt_key(context, session))
+    if max(len(history), server_attempts) >= 3:
+        return commit(("本轮修复已达到 3 次尝试上限；请开始新的分析后再修复。", None,
+                        gr.update(interactive=False), gr.update(interactive=False)))
+    feedback = _fix_feedback(previous)
+    explicit_manual = bool(old_text and new_text) and not _client.cfg.available()
+    remembered = None if explicit_manual else _MEMORY.lookup(
+        source_digest=context["source_digest"], pack_id=context["pack_id"],
+        defect_signature=str((pack.get("defect") or {}).get("signature") or ""),
+        tool_version=__version__)
+
+    if remembered is not None:
+        patch = {key: remembered["patch"].get(key) for key in ("path", "old", "new")}
+        proposer = "memory"
+        _TRACE.record(run_id=context["pack_id"], tool="memory_hit",
+                      inputs={"key": remembered["key"]},
+                      output={"patch": patch}, cost={}, wall_ms=0)
+    elif _client.cfg.available():
+        sources = stage_sources(GAMES_DIR / game, WORK / "propose")
+        patch = LLMProposer(_client).propose(pack, sources, feedback=feedback)
+        if not patch or not all(isinstance(patch.get(k), str) and patch[k]
+                                for k in ("path", "old", "new")):
+            return commit(("模型未给出可审批的精确补丁；未生成审批令牌。", None,
+                            gr.update(interactive=False), gr.update(interactive=False)))
+        proposer = "llm"
+    else:
+        if not old_text or not new_text:
+            return commit(("补丁的 old / new 都不能为空 —— 空补丁永远不会改变判据。", None,
+                            gr.update(interactive=False), gr.update(interactive=False)))
+        patch = {"path": "index.html", "old": old_text, "new": new_text}
+        proposer = "manual"
+
+    if is_stale():
+        return commit((gr.skip(),) * 4)
+    approval = issue_approval(
+        **context,
+        path=patch["path"],
+        old=patch["old"],
+        new=patch["new"],
+        proposer=proposer,
+        risk=evaluate_risk(patch["old"], patch["new"]),
+    )
+    attempt = max(len(history), server_attempts) + 1
+    origin_label = {"llm": "模型生成", "memory": "证据记忆", "manual": "人工提供"}.get(proposer, proposer)
+    md = (
+        f"### 第 {attempt} 次补丁待审批\n\n"
+        f"- 来源：**{origin_label}**\n"
+        f"- 风险：**{approval.risk}**\n"
+        f"- 文件：`{approval.path}`\n"
+        f"- 复现包：`{approval.pack_id}`\n\n"
+        f"```diff\n- {approval.old}\n+ {approval.new}\n```"
+    )
+    if proposer == "memory":
+        md += ("\n\n> 🧠 记忆命中：同源码摘要 + 同复现包 + 同缺陷签名 + 同工具版本。"
+               "记忆只是提示，不是结论 —— 本次仍会重新执行并复验。")
+    if history:
+        md = _render_fix_history(history) + "\n\n" + md
+    if patch.get("explanation"):
+        md += f"\n\n模型说明：{patch['explanation']}"
+    return commit((md, approval, gr.update(interactive=True), gr.update(interactive=True)))
+
+
+_FIX_STATE_LOCK = threading.Lock()
+_FIX_OUTPUT_LOCK = threading.RLock()
+_FIX_GENERATIONS: dict[tuple[str | None, str | None], int] = {}
+_FIX_SESSION_PACKS: dict[str, str] = {}
+_FIX_ATTEMPTS: dict[tuple[str, str, str, str], int] = {}
+
+
+def _fix_slot_key(pack_path: str | None) -> str | None:
+    return str(pathlib.Path(pack_path).resolve()) if pack_path else None
+
+
+def _fix_generation(slot: str | None, session: str | None = None) -> int:
+    with _FIX_STATE_LOCK:
+        return _FIX_GENERATIONS.setdefault((session, slot), 0)
+
+
+def _fix_attempt_key(context: dict, session: str | None = None) -> tuple[str, str, str, str]:
+    return session or "", context["pack_id"], context["pack_sha256"], context["source_digest"]
+
+
+def _fix_attempt_count(key: tuple[str, str, str, str]) -> int:
+    with _FIX_STATE_LOCK:
+        return _FIX_ATTEMPTS.get(key, 0)
+
+
+def _reserve_fix_attempt(key: tuple[str, str, str, str]) -> int | None:
+    with _FIX_STATE_LOCK:
+        count = _FIX_ATTEMPTS.get(key, 0)
+        if count >= 3:
+            return None
+        _FIX_ATTEMPTS[key] = count + 1
+        return count + 1
+
+
+def _rollback_fix_attempt(key: tuple[str, str, str, str], reserved: int) -> None:
+    with _FIX_STATE_LOCK:
+        if _FIX_ATTEMPTS.get(key) != reserved:
+            return
+        if reserved <= 1:
+            _FIX_ATTEMPTS.pop(key, None)
+        else:
+            _FIX_ATTEMPTS[key] = reserved - 1
+
+
+def _reset_fix_outputs(pack_path: str | None = None,
+                       request: gr.Request | None = None) -> tuple[str, str, str, None, Any, Any, str]:
+    incoming = _fix_slot_key(pack_path)
+    session = getattr(request, "session_hash", None)
+    with _FIX_OUTPUT_LOCK:
+        with _FIX_STATE_LOCK:
+            if session:
+                previous = _FIX_SESSION_PACKS.get(session)
+                affected = previous if previous is not None else incoming
+                if affected is not None:
+                    key = (session, affected)
+                    _FIX_GENERATIONS[key] = _FIX_GENERATIONS.get(key, 0) + 1
+                if incoming:
+                    _FIX_SESSION_PACKS[session] = incoming
+                else:
+                    _FIX_SESSION_PACKS.pop(session, None)
+            elif incoming is None:
+                for key in _FIX_GENERATIONS:
+                    _FIX_GENERATIONS[key] += 1
+            else:
+                key = (None, incoming)
+                _FIX_GENERATIONS[key] = _FIX_GENERATIONS.get(key, 0) + 1
+    return ("{\"skipped\": true, \"reason\": \"no_pack\"}", "", "", None,
+            gr.update(interactive=False), gr.update(interactive=False), "")
+
+
+def apply_fix(game: str, pack_path: str | None, approval: ApprovalToken | None,
+              previous_fix: str | dict | None = None, current_verdict: str = "",
+              request: gr.Request | None = None):
+    slot = _fix_slot_key(pack_path)
+    session = getattr(request, "session_hash", None)
+    generation = _fix_generation(slot, session)
+
+    def stale_result():
+        return (gr.skip(),) * 7
+
+    def is_stale() -> bool:
+        return _fix_generation(slot, session) != generation
+
+    def commit(result):
+        with _FIX_OUTPUT_LOCK:
+            return stale_result() if is_stale() else result
+
+    previous = _fix_payload(previous_fix)
+    if previous is not None and pack_path:
+        pack, pack_bytes, error = _read_fix_pack(pack_path, game)
+        if not error:
+            previous = _matching_fix_payload(previous, _fix_approval_context(game, pack, pack_bytes))
+        else:
+            previous = None
+    preserved = json.dumps(previous, ensure_ascii=False, indent=2) if previous is not None else "{}"
+    if is_stale():
+        return commit(stale_result())
+    if not isinstance(approval, ApprovalToken):
+        return commit(("❌ 没有待审批补丁。", preserved, "",
+                       gr.update(interactive=False), gr.update(interactive=False), None, current_verdict))
+    history = _fix_history(previous)
+    try:
+        approved = consume_approval(approval, "approve")
+    except ValueError:
+        return commit(("❌ 补丁令牌状态不允许审批。", preserved, "",
+                       gr.update(interactive=False), gr.update(interactive=False), approval, current_verdict))
+    with _FIX_OUTPUT_LOCK:
+        if is_stale():
+            return commit(stale_result())
+        reserved = _reserve_fix_attempt(_fix_attempt_key({
+            "pack_id": approved.pack_id,
+            "pack_sha256": approved.pack_sha256,
+            "source_digest": approved.source_digest,
+        }, session))
+    if reserved is None:
+        return commit(("本轮修复已达到 3 次尝试上限；请开始新的分析后再修复。", preserved,
+                       "### 审批未执行", gr.update(interactive=False), gr.update(interactive=False),
+                       approved, current_verdict))
+    fixed, payload = do_fix(game, pack_path, approved)
+    data = json.loads(payload)
+    data.update({
+        "pack_id": approved.pack_id,
+        "pack_sha256": approved.pack_sha256,
+        "source_digest": approved.source_digest,
+    })
+    skipped = bool(data.get("skipped"))
+    counts_as_attempt = skipped and bool(data.get("counts_as_attempt"))
+    if skipped and not counts_as_attempt:
+        _rollback_fix_attempt(_fix_attempt_key(data, session), reserved)
+    with _FIX_OUTPUT_LOCK:
+        if is_stale():
+            return commit(stale_result())
+        attempt = max(len(history) + 1, reserved)
+        if skipped:
+            if counts_as_attempt:
+                data["attempt"] = attempt
+                if history:
+                    data["history"] = history
+                    fixed = _render_fix_history(history) + "\n\n" + fixed
+                fixed = f"## 第 {attempt} 次执行失败\n\n" + fixed
+                status = f"第 {attempt} 次补丁执行失败（已计次）"
+                verdict = _verdict_after_fix(fixed, data, current_verdict)
+                payload = json.dumps(data, ensure_ascii=False, indent=2)
+            else:
+                payload = preserved
+                status = "本次未执行，未消耗尝试次数"
+                verdict = current_verdict
+        else:
+            if history:
+                fixed = _render_fix_history(history) + "\n\n" + fixed.replace(
+                    "## 修复结果", f"## 第 {attempt} 次修复结果", 1)
+                data["history"] = history
+                data["attempt"] = attempt
+            status = f"第 {attempt} 次补丁已批准并执行"
+            verdict = _verdict_after_fix(fixed, data, current_verdict)
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+        if is_stale():
+            return commit(stale_result())
+        return (fixed, payload, f"### {status}", gr.update(interactive=False),
+                gr.update(interactive=False), approved, verdict)
+
+
+def reject_fix(approval: ApprovalToken | None, pack_path: str | None = None,
+               request: gr.Request | None = None):
+    slot = _fix_slot_key(pack_path)
+    session = getattr(request, "session_hash", None)
+    generation = _fix_generation(slot, session)
+
+    def commit(result):
+        with _FIX_OUTPUT_LOCK:
+            return (gr.skip(),) * 4 if _fix_generation(slot, session) != generation else result
+
+    if not isinstance(approval, ApprovalToken):
+        return commit(("### 补丁已拒绝", None,
+                        gr.update(interactive=False), gr.update(interactive=False)))
+    try:
+        rejected = consume_approval(approval, "reject")
+    except ValueError:
+        return commit(("### 补丁令牌状态不允许拒绝", approval,
+                        gr.update(interactive=False), gr.update(interactive=False)))
+    return commit(("### 补丁已拒绝", rejected,
+                    gr.update(interactive=False), gr.update(interactive=False)))
+
+
+def _verdict_after_fix(fix_md: str, fix_json: str | dict, current_verdict: str) -> str:
+    data = json.loads(fix_json) if isinstance(fix_json, str) else fix_json
+    if not data or (data.get("skipped") and not data.get("counts_as_attempt")):
+        return current_verdict
+    before = (data.get("defect_before") or {}).get("kind")
+    after = (data.get("defect_after") or {}).get("kind")
+    regression = data.get("regression") or {}
+    if data.get("ok"):
+        return (
+            "## 本局结论：**红转绿** ✅\n\n"
+            "> 💡 **人话版**：补丁已通过原判据与回归种子复核，右栏结论同步转为通过。\n\n"
+            f"- 修复前判据：`{before}`\n"
+            f"- 修复后判据：`{after or '不再开火'}`\n"
+            f"- 回归种子：`{regression.get('seeds', '未知')}`\n\n"
+            "完整 diff 与逐项回归读数见「修复补丁」页。"
+        )
+    if data.get("skipped"):
+        reason = data.get("error_code") or data.get("reason") or "未执行"
+        after_text = f"执行失败：{reason}"
+    elif data.get("defect_check") == "inconclusive":
+        after_text = f"不可判定：{data.get('defect_check_reason') or '原因未记录'}"
+    elif data.get("defect_check") == "clear" and not after:
+        after_text = "原缺陷不再开火，但回归未通过"
+    else:
+        after_text = after or ("未产生有效补丁" if not data.get("patch") else "不再开火")
+    return (
+        "## 本局结论：**修复未通过** 🔴\n\n"
+        "> 💡 **人话版**：这次补丁没有同时通过原判据与回归复核，不能把结论改成成功。\n\n"
+        f"- 修复前判据：`{before}`\n"
+        f"- 修复后判据：`{after_text}`\n\n"
+        "请查看「修复补丁」页的失败原因后再试。"
+    )
 
 
 # ── 视觉系统：深色智能体控制台（借鉴 Claude / Qoder / DeepSeek 的控制台语言）──
@@ -335,6 +1101,7 @@ _CSS = """
   --pt-bg:#0b0e14; --pt-surface:#12161f; --pt-surface2:#171c28; --pt-border:#242c3d;
   --pt-text:#e7eaf2; --pt-muted:#8f97ab; --pt-accent:#4f8cff; --pt-accent2:#8b7bff;
   --pt-ok:#34d399; --pt-warn:#fbbf24; --pt-danger:#f87171; --pt-cyan:#22d3ee;
+  color-scheme:dark; accent-color:var(--pt-accent);
 }
 .gradio-container{max-width:1480px!important;margin:0 auto!important;padding:20px 26px 40px!important;
   background:var(--pt-bg)!important;font-family:system-ui,-apple-system,'Segoe UI',sans-serif!important;color:var(--pt-text)!important;}
@@ -364,6 +1131,14 @@ footer{display:none!important;}
 .status-banner .prose,.status-banner p{font-size:13px!important;color:var(--pt-muted)!important;}
 /* layout */
 .console{gap:16px!important;align-items:stretch!important;}
+/* agent 三栏：左输入/场景、中对话核心、右工具/产出 */
+.agent-console{align-items:stretch!important;flex-wrap:nowrap!important;}
+.rail-left{flex:0 0 280px!important;min-width:0!important;max-width:300px!important;}
+.rail-right{flex:0 0 340px!important;min-width:0!important;max-width:360px!important;}
+.chat-core{flex:1 1 0!important;min-width:0!important;}
+.rail-right .stage{padding:10px!important;}
+.rail-right .stage iframe{width:100%!important;height:240px!important;}
+.rail-right .status-banner{margin-bottom:10px!important;}
 .rail{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:16px!important;
   padding:18px!important;gap:12px!important;box-shadow:0 8px 26px rgba(0,0,0,.3);}
 .rail-title{font:700 11px/1 ui-monospace,'Cascadia Code',Consolas,monospace;letter-spacing:.18em;color:var(--pt-muted);
@@ -419,7 +1194,13 @@ textarea,.code-json{background:var(--pt-surface2)!important;border:1px solid var
 /* 窄屏封存证据宽表在 prose 容器内横滚（表格保持 table 布局），不撑破页面。 */
 .evidence .prose{overflow-x:auto;}
 /* 窄屏：约束容器/列的 min-content，宽内容内部横滚或纵排，页面不横向溢出。 */
-@media (max-width:640px){
+@media (min-width:1024px) and (max-width:1200px){
+  .agent-console{gap:12px!important;}
+  .rail-left{flex-basis:240px!important;}
+  .rail-right{flex-basis:300px!important;}
+  .rail{padding:14px!important;}
+}
+@media (max-width:1023px){
   .wrap,.contain,.column,.rail,.stage-col,.block,.form{min-width:0!important;}
   /* 滚动容器切断 min-content 向上传播，外壳（fit-content）才肯缩到视口宽。 */
   .prose{overflow-x:auto!important;}
@@ -428,6 +1209,8 @@ textarea,.code-json{background:var(--pt-surface2)!important;border:1px solid var
   .evidence td,.evidence th{word-break:break-all!important;white-space:normal!important;}
   .console{flex-direction:column!important;}
   .rail,.stage-col{width:100%!important;flex:0 0 auto!important;}
+  .chat-core{width:100%!important;flex:0 0 auto!important;order:-1;}
+  .rail-left,.rail-right{max-width:100%!important;min-width:0!important;}
   .pt-header{flex-wrap:wrap!important;gap:10px!important;}
   .pt-badges{margin-left:0!important;flex-wrap:wrap!important;}
   .pt-hero{flex-wrap:wrap!important;}
@@ -526,24 +1309,260 @@ textarea,.code-json{background:var(--pt-surface2)!important;border:1px solid var
   .gradio-container::before,.pt-logo,.pt-badge::before{animation:none!important;}
   .pt-header,.pt-hero,.pt-guide,.status-banner,.rail,.stage-col,.console-tabs,.evidence{animation:none!important;}
 }
+/* 键盘焦点环：交互舒适度与可访问性 */
+button:focus-visible,.step-btn:focus-visible,.preset-btn:focus-visible,.console-tabs .tab-nav button:focus-visible,
+a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[role="button"]:focus-visible{
+  outline:2px solid var(--pt-cyan)!important;outline-offset:2px!important;}
+::selection{background:rgba(79,140,255,.35);color:#fff;}
+/* 打印面：浅色可读报告，隐藏交互 chrome，去动画/阴影 */
+@media print{
+  :root{--pt-bg:#fff!important;--pt-surface:#fff!important;--pt-surface2:#f5f5f5!important;--pt-border:#bbb!important;--pt-text:#111!important;--pt-muted:#444!important;}
+  html,body{background:#fff!important;}
+  .gradio-container::before{display:none!important;}
+  .rail,.console-tabs,.step-btn,.preset-btn,.pt-badges,.pt-hero-chips,iframe,footer,.pt-empty,.pt-guide,.preset-hint,textarea,.code-json,#chat-input,.chat-send{display:none!important;}
+  .pt-header,.pt-hero,.status-banner,.stage,.panel{animation:none!important;box-shadow:none!important;}
+  .pt-name,.pt-hero-title,.pt-empty-title,.panel .prose h2{color:#111!important;}
+  .panel code,.prose code{background:#f2f2f2!important;color:#000!important;border-color:#ccc!important;}
+  .prose th{background:#eee!important;color:#333!important;}
+  *{animation:none!important;transition:none!important;}
+}
+"""
+
+_WORKBENCH_CSS = """
+:root{color-scheme:light!important;--pt-bg:#f6f5f3;--pt-surface:#ffffff;--pt-surface2:#fafaf9;
+  --pt-border:#e4e1dc;--pt-text:#1b1a18;--pt-muted:#6e6a63;--pt-accent:#8a6a2f;
+  --pt-ok:#4f7a5e;--pt-warn:#8a6a2f;--pt-danger:#9c5a3c;--pt-cyan:#8a6a2f;}
+:root[data-pt-theme="dark"]{color-scheme:dark!important;--pt-bg:#0f1115;--pt-surface:#15181d;
+  --pt-surface2:#191d23;--pt-border:#23272e;--pt-text:#e6e8eb;--pt-muted:#8a9099;
+  --pt-accent:#c9a96a;--pt-ok:#7fa88b;--pt-warn:#c08a2e;--pt-danger:#c97b5a;--pt-cyan:#c9a96a;}
+.gradio-container{max-width:1440px!important;padding:12px!important;background:var(--pt-bg)!important;
+  color:var(--pt-text)!important;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif!important;}
+.gradio-container::before{display:none!important;}
+footer{display:none!important;}
+.pt-topbar{display:flex;align-items:center;gap:10px;padding:8px 12px;margin-bottom:10px;
+  background:var(--pt-surface);border:1px solid var(--pt-border);border-radius:8px;}
+.pt-mark{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;background:var(--pt-text);color:var(--pt-surface);}
+.pt-name{font-size:14px;font-weight:650;color:var(--pt-text);}
+.pt-sub{font-size:var(--fs-caption);color:var(--pt-muted);border-left:1px solid var(--pt-border);padding-left:12px;}
+.pt-spacer{flex:1;}
+.pt-status{font-size:var(--fs-caption);color:var(--pt-muted);white-space:nowrap;}
+.pt-appearance{font-size:var(--fs-caption);color:var(--pt-muted);display:inline-flex;gap:6px;align-items:center;white-space:nowrap;}
+.pt-appearance select{appearance:auto;background:var(--pt-surface2);color:var(--pt-text);border:1px solid var(--pt-border);border-radius:6px;padding:4px 7px;font-size:var(--fs-caption);}
+.agent-console{align-items:flex-start!important;flex-wrap:nowrap!important;gap:10px!important;}
+.rail-left{flex:0 0 264px!important;max-width:264px!important;}
+.rail-right{flex:0 0 336px!important;max-width:336px!important;}
+.chat-core{flex:1 1 0!important;min-width:0!important;}
+.rail{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:8px!important;
+  padding:0!important;box-shadow:none!important;gap:0!important;overflow:hidden!important;}
+.rail-title{font-size:var(--fs-caption)!important;letter-spacing:.08em!important;color:var(--pt-muted)!important;padding:12px 14px 8px!important;
+  text-transform:uppercase!important;display:block!important;margin:0!important;}
+.rail-title::after{display:none!important;}
+.rail .block,.rail .form{background:transparent!important;border:0!important;box-shadow:none!important;padding:0 14px 10px!important;}
+.rail label span,.rail .label{color:var(--pt-muted)!important;font-size:var(--fs-caption)!important;font-weight:500!important;}
+.rail input,.rail select,.rail textarea,.rail .wrap-inner{background:var(--pt-surface2)!important;border:1px solid var(--pt-border)!important;
+  color:var(--pt-text)!important;border-radius:6px!important;font-size:var(--fs-secondary)!important;box-shadow:none!important;}
+.rail input:focus,.rail select:focus,.rail textarea:focus{border-color:var(--pt-accent)!important;box-shadow:0 0 0 2px rgba(138,106,47,.18)!important;}
+.step-btn{border-radius:6px!important;font-weight:600!important;font-size:var(--fs-control)!important;padding:8px 12px!important;
+  border:1px solid var(--pt-border)!important;background:var(--pt-surface2)!important;color:var(--pt-text)!important;text-align:left!important;box-shadow:none!important;}
+.step-btn:hover{transform:none!important;border-color:var(--pt-accent)!important;box-shadow:none!important;}
+.step-1{background:var(--pt-text)!important;color:var(--pt-surface)!important;border-color:var(--pt-text)!important;}
+.step-2,.step-3{background:transparent!important;color:var(--pt-text)!important;border-color:var(--pt-border)!important;}
+.step-btn:disabled{opacity:.45!important;cursor:not-allowed!important;}
+.stage-col{gap:10px!important;}
+.chat-core .panel{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:8px!important;
+  padding:0!important;box-shadow:none!important;}
+.chat-core [role="log"]{background:var(--pt-surface)!important;}
+.chat-core .message-row{font-size:var(--fs-chat)!important;line-height:var(--lh-body)!important;}
+.chat-core .bubble{background:var(--pt-surface2)!important;border-color:var(--pt-border)!important;color:var(--pt-text)!important;}
+#chat-input textarea{background:var(--pt-surface2)!important;border:1px solid var(--pt-border)!important;color:var(--pt-text)!important;
+  border-radius:8px!important;font-size:var(--fs-chat)!important;}
+.chat-send{background:var(--pt-text)!important;color:var(--pt-surface)!important;border-radius:6px!important;font-weight:600!important;}
+.stage{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:8px!important;padding:10px!important;box-shadow:none!important;}
+.stage iframe{border:1px solid var(--pt-border)!important;border-radius:6px!important;background:var(--pt-surface2)!important;}
+.panel{background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;border-radius:8px!important;padding:12px 14px!important;box-shadow:none!important;}
+.panel .prose h2,.panel .prose h3{font-size:var(--fs-title)!important;color:var(--pt-text)!important;border-color:var(--pt-border)!important;}
+.panel .prose,.panel p,.panel li{color:var(--pt-text)!important;font-size:var(--fs-body)!important;line-height:var(--lh-body)!important;}
+.panel code,.prose code{background:var(--pt-surface2)!important;color:var(--pt-text)!important;border-color:var(--pt-border)!important;font-size:var(--fs-code)!important;}
+.prose th{background:var(--pt-surface2)!important;color:var(--pt-muted)!important;border-color:var(--pt-border)!important;}
+.prose td{border-color:var(--pt-border)!important;color:var(--pt-text)!important;}
+.comparison{overflow-x:auto!important;}
+.comparison table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:var(--fs-table);}
+.comparison th,.comparison td{padding:7px 6px;border-bottom:1px solid var(--pt-border);text-align:left;vertical-align:top;overflow-wrap:anywhere;}
+.comparison th{color:var(--pt-muted);font-weight:600;}
+.comparison td{color:var(--pt-text);}
+.console-tabs .tab-nav{border-bottom:1px solid var(--pt-border)!important;gap:4px!important;margin-bottom:8px!important;}
+.console-tabs .tab-nav button{color:var(--pt-muted)!important;border:none!important;border-bottom:2px solid transparent!important;
+  background:transparent!important;font-size:var(--fs-tab)!important;padding:8px 12px!important;}
+.console-tabs .tab-nav button.selected{color:var(--pt-text)!important;border-bottom-color:var(--pt-accent)!important;}
+.tabitem{background:transparent!important;border:none!important;padding:0!important;}
+.evidence{margin-top:10px!important;}
+.evidence .prose{overflow-x:auto;}
+.pt-footer{margin-top:10px!important;color:var(--pt-muted)!important;text-align:center!important;font-size:var(--fs-caption)!important;}
+.pt-empty{padding:20px 14px!important;min-height:0!important;gap:10px!important;}
+.pt-empty-title{font-size:var(--fs-title)!important;color:var(--pt-text)!important;text-align:left!important;}
+.pt-empty-lead{color:var(--pt-muted)!important;font-size:var(--fs-secondary)!important;text-align:left!important;max-width:none!important;}
+.pt-empty-mascot{display:none!important;}
+.pt-steps,.pt-step,.pt-step-arrow,.pt-empty-hint{display:none!important;}
+.preset-btn{border-radius:6px!important;font-size:var(--fs-secondary)!important;font-weight:500!important;text-align:left!important;
+  padding:6px 8px!important;border:1px solid var(--pt-border)!important;background:var(--pt-surface2)!important;color:var(--pt-text)!important;}
+.preset-btn:hover{border-color:var(--pt-accent)!important;background:var(--pt-surface)!important;transform:none!important;}
+.preset-hint,.preset-hint p{font-size:var(--fs-caption)!important;color:var(--pt-muted)!important;line-height:1.5!important;}
+.rail .info{color:var(--pt-muted)!important;font-size:var(--fs-caption)!important;line-height:1.5!important;}
+[class*="label"]{background:transparent!important;color:var(--pt-muted)!important;border:0!important;box-shadow:none!important;}
+.file-preview,.file-preview table,.file-preview td,.file-preview tr,.file-preview tbody,.upload-container,.file-upload{
+  background:var(--pt-surface2)!important;color:var(--pt-text)!important;border-color:var(--pt-border)!important;}
+.file-preview a,.file-name,.file-preview .file-name{color:var(--pt-text)!important;}
+.file-preview .file-size,.file-preview td{color:var(--pt-muted)!important;}
+.file-preview svg,.upload-container svg{fill:var(--pt-muted)!important;color:var(--pt-muted)!important;}
+textarea,.code-json{background:var(--pt-surface2)!important;border:1px solid var(--pt-border)!important;color:var(--pt-text)!important;border-radius:6px!important;}
+*::-webkit-scrollbar-track{background:var(--pt-bg)!important;}
+*::-webkit-scrollbar-thumb{background:var(--pt-border)!important;border-color:var(--pt-bg)!important;}
+*::-webkit-scrollbar-thumb:hover{background:var(--pt-accent)!important;}
+button:focus-visible,.step-btn:focus-visible,.preset-btn:focus-visible,.console-tabs .tab-nav button:focus-visible,
+a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[role="button"]:focus-visible{
+  outline:2px solid var(--pt-accent)!important;outline-offset:2px!important;}
+@media (max-width:1023px){
+  .agent-console{flex-direction:column!important;}
+  .rail,.rail-left,.rail-right,.chat-core,.stage-col{width:100%!important;max-width:none!important;flex:0 0 auto!important;}
+  .chat-core{order:-1;}
+}
+@media (max-width:640px){
+  .step-btn{padding:12px 14px!important;}
+  .preset-btn{padding:10px 10px!important;}
+  .console-tabs .tab-nav button{padding:10px 12px!important;}
+  .rail input,.rail select,.rail textarea{padding:10px 10px!important;}
+}
+@media print{
+  html,body,.gradio-container{background:#fff!important;color:#111!important;}
+  .pt-topbar,.rail,.console-tabs,.step-btn,.preset-btn,.pt-empty,textarea,.code-json,#chat-input,.chat-send,
+  .pt-inspector-tabs,.pt-topactions,.pt-nav,.pt-sessions,.pt-new,
+  iframe,.file-preview,.upload-container{display:none!important;}
+  .panel,.stage,.evidence{background:#fff!important;color:#111!important;border-color:#bbb!important;box-shadow:none!important;}
+  .panel .prose,.panel p,.panel li,.prose td,.prose code{color:#111!important;}
+  .panel .prose h2,.panel .prose h3{color:#111!important;}
+  .panel code,.prose code{background:#f2f2f2!important;color:#000!important;}
+  .prose th{background:#eee!important;color:#333!important;}
+}
+.pt-topactions{position:absolute;top:10px;right:16px;display:flex;gap:8px;z-index:5;}
+.pt-topbtn button{padding:6px 12px!important;font-size:12px!important;border-radius:7px!important;}
+.pt-sidebar{background:var(--pt-surface2)!important;border-right:1px solid var(--pt-border)!important;}
+.pt-new{width:100%!important;margin-bottom:8px!important;}
+.pt-new button{width:100%!important;}
+.pt-nav{display:flex;flex-direction:column;gap:2px;margin-bottom:8px;}
+.pt-navbtn button{justify-content:flex-start!important;text-align:left!important;background:transparent!important;
+  border:0!important;color:var(--pt-muted)!important;font-size:12.5px!important;padding:6px 8px!important;border-radius:6px!important;
+  box-shadow:none!important;}
+.pt-navbtn button:hover{background:var(--pt-surface)!important;color:var(--pt-text)!important;}
+.pt-sessions{display:flex;flex-direction:column;gap:6px;margin-bottom:10px;}
+.pt-session{display:flex;gap:8px;align-items:flex-start;padding:6px 8px;border-radius:7px;
+  background:var(--pt-surface)!important;border:1px solid var(--pt-border)!important;}
+.pt-dot{width:7px;height:7px;border-radius:50%;background:var(--pt-accent)!important;margin-top:5px;flex:0 0 auto;}
+.pt-session-name{font-size:12.5px;color:var(--pt-text)!important;font-weight:600;}
+.pt-session-meta{font-size:11px;color:var(--pt-muted)!important;}
+.pt-inspector-tabs .tab-nav{border-bottom:1px solid var(--pt-border)!important;}
+.pt-inspector-tabs .tab-nav button{font-size:12.5px!important;color:var(--pt-muted)!important;}
+.pt-inspector-tabs .tab-nav button.selected{color:var(--pt-text)!important;border-bottom:2px solid var(--pt-accent)!important;}
+.chat-core .message-row.bot-row .message{background:var(--pt-surface)!important;
+  border:1px solid var(--pt-border)!important;border-radius:10px!important;}
+.pt-topbtn button:focus-visible,.pt-navbtn button:focus-visible,.pt-new button:focus-visible{
+  outline:2px solid var(--pt-accent)!important;outline-offset:2px!important;}
+.gradio-container .pt-topbtn button:focus-visible,.gradio-container .pt-navbtn button:focus-visible,
+.gradio-container .pt-new button:focus-visible,.gradio-container .step-btn button:focus-visible{
+  outline:2px solid var(--pt-accent)!important;outline-offset:2px!important;}
+.gradio-container button:focus-visible,.gradio-container .chat-send:focus-visible,
+.gradio-container .chat-send button:focus-visible,.gradio-container button.primary:focus-visible{
+  outline:2px solid var(--pt-accent)!important;outline-offset:2px!important;}
 """
 
 _MOBILE_HEAD = """<style>
 /* light-dom 外壳不受 Blocks(css=) 的 shadow 作用域管辖，窄屏宽度须在这里约束。 */
+/* 字阶变量也必须放这里：Blocks(css=) 内 @media 的 :root 会被 Gradio 6.31 加前缀成
+   匹配空的选择器（t123-reviewG P1-1 实证），窄屏放大将成死代码。
+   桌面紧凑、窄屏放大正文与触达（参照 Qoder / DeepSeek 的阅读节奏）；
+   任何可见文本不低于 11px，窄屏正文/聊天不低于 14px。 */
+:root{--fs-chat:14px;--fs-body:13.5px;--fs-secondary:12.5px;--fs-caption:11.5px;
+  --fs-title:16px;--fs-code:12.5px;--fs-control:13px;--fs-tab:12.5px;--fs-table:12px;--lh-body:1.6;}
+@media (max-width:1023px){:root{--fs-title:15.5px;}}
+@media (max-width:640px){:root{--fs-chat:15px;--fs-body:14px;--fs-secondary:13px;--fs-caption:12px;
+  --fs-title:15px;--fs-control:14px;--fs-tab:13px;--fs-table:12.5px;--lh-body:1.65;}}
 @media (max-width:640px){
   .gradio-container{width:100vw!important;max-width:100vw!important;min-width:0!important;}
   .main.fillable{width:100%!important;max-width:100%!important;min-width:0!important;}
 }
-</style>"""
+/* 打印：外壳与报告面板一起转浅色，隐藏装饰头和开发者交互区 */
+@media print{
+  html,body{background:#fff!important;}
+  html body div.gradio-container{
+    --pt-bg:#fff!important;--pt-surface:#fff!important;--pt-surface2:#f5f5f5!important;
+    --pt-text:#111!important;--pt-muted:#444!important;--pt-border:#bbb!important;
+    background:#fff!important;background-color:#fff!important;color:#111!important;}
+  .pt-header,.pt-hero,.status-banner,.pt-guide,.rail-title,.pt-badges,.pt-hero-chips,
+  .accordion,[class*="accordion"],.console-tabs,.pt-inspector-tabs,.pt-topactions,.pt-nav,.pt-sessions,.pt-new,
+  .rail,.step-btn,.preset-btn,.pt-empty,
+  .stage-col .block.panel.padded,.block.stage.hide-container,
+  textarea,.code-json,iframe,.file-preview,.upload-container,#chat-input,.chat-send{display:none!important;}
+  .panel,.stage,.evidence{background:#fff!important;background-color:#fff!important;color:#111!important;
+    border-color:#bbb!important;box-shadow:none!important;}
+  .panel .prose,.panel p,.panel li,.prose td,.prose code{color:#111!important;}
+  .panel .prose h2,.panel .prose h3{color:#111!important;border-color:#bbb!important;}
+  .panel code,.prose code{background:#f2f2f2!important;color:#000!important;border-color:#ccc!important;}
+  .prose th{background:#eee!important;color:#333!important;border-color:#999!important;}
+  .prose td{border-color:#999!important;}
+  .pt-footer{color:#444!important;}
+  @page{margin:12mm;}
+}
+</style>
+<script>
+(() => {
+  const key = 'playtest:appearance';
+  const scheme = matchMedia('(prefers-color-scheme: dark)');
+  let choice = 'light';
+  try {
+    const saved = localStorage.getItem(key);
+    if (['light', 'dark', 'system'].includes(saved)) choice = saved;
+  } catch (e) {}
+  const apply = () => {
+    document.documentElement.dataset.ptTheme =
+      choice === 'system' ? (scheme.matches ? 'dark' : 'light') : choice;
+  };
+  apply();
+  scheme.addEventListener('change', () => { if (choice === 'system') apply(); });
+  document.addEventListener('DOMContentLoaded', () => {
+    const select = document.getElementById('pt-appearance');
+    if (!select) return;
+    select.value = choice;
+    select.addEventListener('change', () => {
+      choice = select.value;
+      apply();
+      try { localStorage.setItem(key, choice); } catch (e) {}
+    });
+  });
+  document.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (!t || t.tagName !== 'BUTTON') return;
+    setTimeout(() => {
+      const accent = document.documentElement.dataset.ptTheme === 'dark' ? '#d4b06a' : '#8a6a2f';
+      t.style.setProperty('outline', '2px solid ' + accent, 'important');
+      t.style.setProperty('outline-offset', '2px', 'important');
+    }, 30);
+  });
+})();
+</script>"""
 
 _HEADER = """
-<div class="pt-header">
-  <div class="pt-logo"><svg width="26" height="26" viewBox="0 0 24 24" fill="none">
-    <path d="M6 4l12 8-12 8V4z" fill="#fff" opacity=".95"/>
-    <circle cx="18.5" cy="5.5" r="2.4" fill="#22d3ee"/></svg></div>
-  <div class="pt-brand"><div class="pt-name">Play<em>Test</em></div>
-    <div class="pt-tag">AI 试玩员 · 自动玩游戏 · 找 bug · 可复现 · 给补丁</div></div>
-  <div class="pt-badges"><span class="pt-badge">GSPP v0.1</span><span class="pt-badge v">可复现验证</span><span class="pt-badge">MIT</span></div>
+<div class="pt-topbar">
+  <div class="pt-mark"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 4l12 8-12 8V4z" fill="currentColor"/></svg></div>
+  <div class="pt-name">PlayTest</div>
+  <div class="pt-sub">上传或选择你的游戏，AI 自己试玩并给出可复现的缺陷结论</div>
+  <div class="pt-spacer"></div>
+  <span class="pt-status">模型端点未配置 · 仅确定性检测</span>
+  <label class="pt-appearance">外观
+    <select id="pt-appearance" aria-label="外观">
+      <option value="light">浅色</option>
+      <option value="dark">深色</option>
+      <option value="system">跟随系统</option>
+    </select>
+  </label>
 </div>
 """
 
@@ -580,37 +1599,15 @@ _CREATOR_HERO = """
 </div>
 """
 
-_GUIDE = """
-<div class="pt-guide">
-  <div class="pt-guide-title">三步上手 · 跟着点就行</div>
-  <div class="pt-guide-steps">
-    <div class="pt-gstep"><span class="pt-gn">1</span><div><b>点「① 开始试玩」</b><span>AI 自动玩游戏、找出藏着的 bug，画面和「人话版」结论实时出现在右边。</span></div></div>
-    <div class="pt-gstep"><span class="pt-gn">2</span><div><b>点「② 一键复现」</b><span>证明这个 bug 不是偶然：新开一个浏览器重跑，逐帧一模一样。</span></div></div>
-    <div class="pt-gstep"><span class="pt-gn">3</span><div><b>点「③ 自动修复」</b><span>给出修复补丁并验证「红转绿」，还会检查别处没被改坏。</span></div></div>
-  </div>
-</div>
-"""
+_CHAT_EMPTY_GUIDE = (
+    "在对话里输入「分析当前游戏」即可开始；也可以先在左侧选好场景，然后直接发送。\n\n"
+    "分析过程会实时出现在本对话流；游戏画面、结论、复现包与运行状态在右栏结果区。"
+)
 
 _EMPTY_STATE = """
 <div class="pt-empty">
-  <div class="pt-empty-mascot">""" + _mascot(56) + """</div>
-  <div class="pt-empty-title">准备好了吗？点左边的 ① 开始试玩</div>
-  <div class="pt-empty-lead">AI 会自己打开游戏、自己玩、自己找 bug。游戏画面和「人话版」结论会出现在这里。<br>
-    不知道选什么？点左侧任一「一键演示」，再点 <b>① 开始试玩</b> 就能看效果。</div>
-  <div class="pt-steps">
-    <div class="pt-step"><span class="pt-step-n">1</span><span class="pt-step-t">读状态</span><span class="pt-step-d">看懂游戏现在的样子</span></div>
-    <div class="pt-step-arrow">→</div>
-    <div class="pt-step"><span class="pt-step-n">2</span><span class="pt-step-t">定动作</span><span class="pt-step-d">决定下一步按什么</span></div>
-    <div class="pt-step-arrow">→</div>
-    <div class="pt-step"><span class="pt-step-n">3</span><span class="pt-step-t">判缺陷</span><span class="pt-step-d">判断有没有 bug</span></div>
-    <div class="pt-step-arrow">→</div>
-    <div class="pt-step"><span class="pt-step-n">4</span><span class="pt-step-t">复现</span><span class="pt-step-d">证明谁都能重现</span></div>
-    <div class="pt-step-arrow">→</div>
-    <div class="pt-step"><span class="pt-step-n">5</span><span class="pt-step-t">修复</span><span class="pt-step-d">给出修复补丁</span></div>
-    <div class="pt-step-arrow">→</div>
-    <div class="pt-step"><span class="pt-step-n">6</span><span class="pt-step-t">回归</span><span class="pt-step-d">确认别处没改坏</span></div>
-  </div>
-  <div class="pt-empty-hint">这是 AI 试玩员的完整流水线：从「看懂游戏」到「修好并回归」，全程自动、全程可解释。</div>
+  <div class="pt-empty-title">本局结果会出现在这里</div>
+  <div class="pt-empty-lead">发送「分析当前游戏」后，右栏显示游戏画面、结论和可复现证据。</div>
 </div>
 """
 
@@ -619,252 +1616,1050 @@ def _theme() -> gr.themes.Base:
     # 用内置 Soft() 作基底（其字体为安全的内置 Font 对象，避免自定义字符串 font
     # 触发 Gradio6 launch() is_custom_theme 比较崩溃，也不引外部 Google Fonts）。
     return gr.themes.Soft().set(
-        body_background_fill="#0b0e14", body_text_color="#e7eaf2",
-        block_background_fill="#12161f", block_border_color="#242c3d", block_label_text_color="#8f97ab",
+        body_background_fill="#f6f5f3", body_text_color="#1b1a18",
+        block_background_fill="#ffffff", block_border_color="#e4e1dc", block_label_text_color="#6e6a63",
         block_label_background_fill="transparent", block_label_border_color="transparent",
-        block_label_shadow="none", block_title_text_color="#e7eaf2", border_color_primary="#242c3d", border_color_accent="#4f8cff",
-        button_primary_background_fill="#4f8cff", button_primary_text_color="#ffffff",
-        button_secondary_background_fill="#171c28", button_secondary_text_color="#e7eaf2",
-        input_background_fill="#171c28", input_border_color="#242c3d", input_placeholder_color="#8f97ab",
-        background_fill_primary="#0b0e14", background_fill_secondary="#12161f",
-        color_accent_soft="#171c28", shadow_spread="0px",
+        block_label_shadow="none", block_title_text_color="#1b1a18", border_color_primary="#e4e1dc", border_color_accent="#8a6a2f",
+        button_primary_background_fill="#1b1a18", button_primary_text_color="#ffffff",
+        button_secondary_background_fill="#fafaf9", button_secondary_text_color="#1b1a18",
+        input_background_fill="#fafaf9", input_border_color="#e4e1dc", input_placeholder_color="#9a958d",
+        background_fill_primary="#f6f5f3", background_fill_secondary="#ffffff",
+        color_accent_soft="#fafaf9", shadow_spread="0px",
     )
 
 
-def _analyze_dir(gdir: pathlib.Path) -> str:
-    from .analyze import analyze_game, render_report_md
-    src = gdir / "original" if (gdir / "original").exists() else gdir
-    index = gdir / "index.html"
-    if not index.exists():
-        return "❌ 找不到 index.html，请确认上传的是网页游戏（含 index.html）。"
-    url = index.resolve().as_uri()
-    if not _BROWSER_SLOT.acquire(timeout=90):
-        return "⏳ 前面还有任务在跑（2 vCPU 只允许一个浏览器），请稍后重试。"
+def _trial_episode(gdir: pathlib.Path, index: pathlib.Path, *,
+                   uploaded_entry: pathlib.Path | None, arm: str | None,
+                   policy: str, seed: int, progress=None, cancelled=None,
+                   usage: dict[str, int] | None = None) -> tuple[Any, str | None]:
+    """跑一局试玩：返回 (episode, None)；提示语非空表示没跑成。"""
+    if usage is None:
+        usage = {}
+    if progress is not None:
+        progress({"type": "waiting_browser"})
+    deadline = time.monotonic() + 90
+    while not _BROWSER_SLOT.acquire(timeout=0.2):
+        if cancelled is not None and cancelled():
+            return None, "已取消"
+        if time.monotonic() >= deadline:
+            return None, "⏳ 前面还有任务在跑，请稍后重试。"
     try:
-        ep = _pw(run_episode, url, 20261105,
-                 POLICIES["curiosity"](seed=20261105), max_steps=20)
+        if uploaded_entry is not None:
+            ep = run_upload_trial(gdir, index, progress=progress, cancelled=cancelled)
+        else:
+            uri = index.resolve().as_uri()
+            if arm:
+                uri += arm
+            policy_options = {"seed": seed}
+            if policy in ("llm", "llm_memory"):
+                policy_options.update(client=_client, usage=usage, memory=policy == "llm_memory")
+            ep = _pw(run_episode, uri, seed,
+                     POLICIES[policy](**policy_options), max_steps=20,
+                     progress=progress, cancelled=cancelled)
     finally:
         _BROWSER_SLOT.release()
-    if ep.error:
-        # 真实游戏可能含跳转外链/重载，试玩中断时仍基于代码阅读出报告（诚实标注，不伪装实跑）。
-        report = analyze_game(src, None, _client)
-        return render_report_md(report) + f"\n\n> ⚠️ 试玩中断（`{ep.error}`），以上建议基于代码阅读。"
-    return render_report_md(analyze_game(src, ep, _client))
+    if cancelled is not None and cancelled():
+        return None, "已取消"
+    incomplete = uploaded_entry is not None and getattr(ep, "resources_blocked", False)
+    if uploaded_entry is not None and not incomplete:
+        defect = getattr(ep, "defect", None)
+        if defect:
+            detail = defect.get("detail", {})
+            if progress is not None:
+                progress({"type": "defect", "kind": defect["kind"],
+                          "step": int(detail.get("found_by_step", 0)) + 1,
+                          "signature": defect.get("signature"),
+                          "witness": detail.get("witness_prefix")})
+    return ep, None
 
 
-def do_analyze(game: str) -> str:
-    return _analyze_dir(GAMES_DIR / game)
+def _analyze_episode_impl(src: pathlib.Path, gdir: pathlib.Path, ep: Any, *,
+                          uploaded_entry: pathlib.Path | None = None, progress=None,
+                          cancelled=None, usage: dict[str, int] | None = None,
+                          pack_box: dict | None = None) -> str:
+    """把一局试玩变成报告文本；复现包在这里落盘。"""
+    from .analyze import analyze_game, render_report_md
 
+    global _LAST_PACK_PATH
+    if usage is None:
+        usage = {}
 
-def _url_is_public(u: str) -> bool:
-    """SSRF 防护：解析主机所有地址，任一为内网/回环/链路本地/保留/组播即拒。
-    注：仅防直接内网地址；DNS rebinding 需固定解析 IP，超出本工具范围（已记限制）。"""
-    import ipaddress
-    import socket
-    from urllib.parse import urlparse
-    host = urlparse(u).hostname
-    if not host:
-        return False
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False
-    return True
+    def is_cancelled() -> bool:
+        return cancelled is not None and cancelled()
 
-
-def do_analyze_upload(file, url) -> str:
-    import os
-    import shutil
-    import urllib.request
-    import uuid
-    import zipfile
-    up = WORK / "uploads" / uuid.uuid4().hex[:8]
-    up.mkdir(parents=True, exist_ok=True)
-    if file is not None:
-        fp = pathlib.Path(file)
-        if fp.suffix.lower() == ".zip":
-            with zipfile.ZipFile(fp) as z:
-                base = up.resolve()
-                total = 0
-                for info in z.infolist():
-                    dest = (up / info.filename).resolve()
-                    if os.path.commonpath([str(base), str(dest)]) != str(base):
-                        return "❌ zip 含越界路径，已拒绝。"
-                    total += info.file_size
-                    if total > 20_000_000:
-                        return "❌ zip 解压后超过 20MB，已拒绝。"
-                z.extractall(up)
+    incomplete = uploaded_entry is not None and getattr(ep, "resources_blocked", False)
+    if getattr(ep, "error", True) or (
+        uploaded_entry is not None and not hasattr(ep, "resources_blocked")
+    ):
+        if uploaded_entry is not None:
+            kind = getattr(ep, "error_kind", "") or browser_failure_kind(getattr(ep, "error", ""))
+            if kind == "browser_sandbox_unavailable":
+                detail = "运行环境未提供浏览器沙箱前提，Chromium 无法启动（非输入问题）"
+            else:
+                detail = "未能在隔离环境完成试玩，请检查输入和所需素材"
         else:
-            if fp.stat().st_size > 5_000_000:
-                return "❌ HTML 文件超过 5MB，已拒绝。"
-            shutil.copy(fp, up / "index.html")
-    elif url and url.strip():
-        u = url.strip()
-        if not u.startswith(("http://", "https://")):
-            return "❌ URL 须以 http:// 或 https:// 开头。"
-        if not _url_is_public(u):
-            return "❌ URL 指向内网/回环/保留地址，已拒绝（仅支持公网游戏）。"
-        try:
-            req = urllib.request.Request(u, headers={"User-Agent": "PlayTest-Analyzer"})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                html = r.read(2_000_001)
-            if len(html) > 2_000_000:
-                return "❌ 页面超过 2MB，已拒绝。"
-            (up / "index.html").write_bytes(html)
-        except Exception as exc:
-            return f"❌ 抓取 URL 失败：`{exc}`"
-    else:
+            detail = f"`{ep.error}`"
+        if progress is not None:
+            progress({"type": "read_sources"})
+            progress({"type": "llm_started"})
+        if is_cancelled():
+            return "已取消"
+        report = analyze_game(src, None, _client, cancelled=cancelled, usage=usage, progress=progress)
+        usage = getattr(report, "usage", {})
+        if progress is not None and "total_tokens" in usage:
+            progress({"type": "metric", "tokens": usage["total_tokens"], **usage})
+        if is_cancelled():
+            return "已取消"
+        return (f"{render_report_md(report, trial_completed=False)}\n\n"
+                f"> ⚠️ 运行出错（试玩中断，{detail}），以上建议基于代码阅读。")
+    if progress is not None:
+        progress({"type": "read_sources"})
+    if is_cancelled():
+        return "已取消"
+    if progress is not None:
+        progress({"type": "llm_started"})
+    if is_cancelled():
+        return "已取消"
+    analysis = analyze_game(src, ep, _client, cancelled=cancelled, usage=usage, progress=progress)
+    usage = getattr(analysis, "usage", {})
+    if progress is not None and "total_tokens" in usage:
+        progress({"type": "metric", "tokens": usage["total_tokens"], **usage})
+    report = render_report_md(analysis, trial_completed=not incomplete)
+    if getattr(ep, "pack", None):
+        (WORK / "packs").mkdir(parents=True, exist_ok=True)
+        _LAST_PACK_PATH = str(save_pack(
+            ep.pack,
+            WORK / "packs" / f"{gdir.name}-{ep.seed}-{pack_id(ep.pack)}.json",
+        ))
+        if pack_box is not None:
+            pack_box["pack_path"] = _LAST_PACK_PATH
+    if is_cancelled():
+        return "已取消"
+    if progress is not None:
+        progress({"type": "report_done"})
+    if incomplete:
+        report += "\n\n> 部分资源未加载。请在 ZIP 中包含游戏所需的本地文件后重试。"
+    return report
+
+
+def _analyze_episode(src: pathlib.Path, gdir: pathlib.Path, ep: Any, *,
+                     uploaded_entry: pathlib.Path | None = None, progress=None,
+                     cancelled=None, usage: dict[str, int] | None = None,
+                     pack_box: dict | None = None) -> str:
+    started = time.monotonic()
+    run_id = f"analysis:{gdir.name}:{getattr(ep, 'seed', 0)}"
+    try:
+        report = _analyze_episode_impl(
+            src, gdir, ep, uploaded_entry=uploaded_entry, progress=progress,
+            cancelled=cancelled, usage=usage, pack_box=pack_box)
+    except Exception as exc:
+        _TRACE.record(
+            run_id=run_id, tool="analyze",
+            inputs={"game": gdir.name, "seed": getattr(ep, "seed", 0)},
+            output={"error": getattr(ep, "error", None), "exception": type(exc).__name__,
+                    "policy_trace": getattr(ep, "policy_trace", {}) or {},
+                    "action_trace": getattr(ep, "action_trace", []) or []},
+            cost=usage or {}, wall_ms=int((time.monotonic() - started) * 1000))
+        raise
+    _TRACE.record(
+        run_id=run_id, tool="analyze",
+        inputs={"game": gdir.name, "seed": getattr(ep, "seed", 0)},
+        output={"error": getattr(ep, "error", None),
+                "policy_trace": getattr(ep, "policy_trace", {}) or {},
+                "action_trace": getattr(ep, "action_trace", []) or [],
+                "pack_id": pack_id(ep.pack) if getattr(ep, "pack", None) else None},
+        cost=usage or {}, wall_ms=int((time.monotonic() - started) * 1000))
+    return report
+
+
+def _analysis_paths(gdir: pathlib.Path, uploaded_entry: pathlib.Path | None) -> tuple[pathlib.Path, pathlib.Path]:
+    src = gdir
+    if uploaded_entry is None and (gdir / "original").is_dir():
+        src = gdir / "original"
+    index = uploaded_entry or gdir / "index.html"
+    return src, index
+
+
+def _analyze_dir(gdir: pathlib.Path, *, uploaded_entry: pathlib.Path | None = None,
+                 progress=None, cancelled=None, pack_box: dict | None = None,
+                 arm: str | None = None, policy: str = "curiosity",
+                 seed: int = 20261105) -> str:
+    usage: dict[str, int] = {}
+
+    def is_cancelled() -> bool:
+        return cancelled is not None and cancelled()
+
+    if is_cancelled():
+        return "已取消"
+    src, index = _analysis_paths(gdir, uploaded_entry)
+    if not index.is_file():
+        return "❌ 找不到 index.html，请确认上传的是网页游戏（含 index.html）。"
+    ep, problem = _trial_episode(gdir, index, uploaded_entry=uploaded_entry, arm=arm,
+                                 policy=policy, seed=seed, progress=progress,
+                                 cancelled=cancelled, usage=usage)
+    if problem:
+        return problem
+    return _analyze_episode(src, gdir, ep, uploaded_entry=uploaded_entry, progress=progress,
+                            cancelled=cancelled, usage=usage, pack_box=pack_box)
+
+
+def _analyze_dir_durable(game: str, *, runtime: AgentRuntime, progress=None, cancelled=None,
+                         arm: str | None = None, policy: str = "curiosity",
+                         seed: int = 20261105, resume_run_id: str | None = None):
+    """把一次分析变成显式任务图：试玩节点落盘后可跨进程续跑。"""
+    from .analyze import AnalysisOutcome
+
+    gdir = GAMES_DIR / game
+    usage: dict[str, int] = {}
+    box: dict = {}
+    src, index = _analysis_paths(gdir, None)
+    if cancelled is not None and cancelled():
+        return AnalysisOutcome("已取消", None)
+    if not index.is_file():
+        return AnalysisOutcome("❌ 找不到 index.html，请确认上传的是网页游戏（含 index.html）。", None)
+
+    registry = ToolRegistry()
+
+    def trial_node(ctx):
+        ep, problem = _trial_episode(gdir, index, uploaded_entry=None, arm=arm,
+                                     policy=policy, seed=seed, progress=progress,
+                                     cancelled=cancelled, usage=usage)
+        if problem:
+            return {"problem": problem}
+        return {"episode": episode_snapshot(ep), "usage": dict(usage)}
+
+    def analyze_node(ctx):
+        trial = ctx.deps.get("trial") or {}
+        if trial.get("problem"):
+            return {"report": trial["problem"], "pack_path": None}
+        usage.update(dict(trial.get("usage") or {}))
+        ep = episode_from_snapshot(trial.get("episode") or {})
+        report = _analyze_episode(src, gdir, ep, progress=progress, cancelled=cancelled,
+                                  usage=usage, pack_box=box)
+        return {"report": report, "pack_path": box.get("pack_path")}
+
+    registry.register("trial", trial_node, capabilities=("browser",))
+    registry.register("analyze", analyze_node, capabilities=("llm",))
+    # 每次调用都换一个带闭包的 registry，但共享同一个状态库与授权范围
+    runner = AgentRuntime(runtime.store, registry, capabilities=tuple(runtime.capabilities),
+                          owner=runtime.owner, lease_ttl=runtime.lease_ttl)
+    graph = TaskGraph(nodes=(
+        NodeSpec("trial", "trial", inputs={"game": game, "policy": policy, "seed": seed}),
+        NodeSpec("analyze", "analyze", inputs={"game": game}, deps=("trial",)),
+    ))
+    inputs = {"game": game, "policy": policy, "seed": seed, "arm": arm or ""}
+    try:
+        if resume_run_id:
+            runner.resume(resume_run_id, graph=graph, inputs=inputs)
+            run_id = resume_run_id
+        else:
+            run_id = runner.start(graph, inputs)
+        outcome = runner.run(run_id, cancel=cancelled)
+    except DigestDrift as exc:
+        return AnalysisOutcome(f"续跑被拒：{exc}", None)
+    if outcome.status == "cancelled":
+        return AnalysisOutcome("已取消", None)
+    analyze = outcome.outputs.get("analyze") or {}
+    return AnalysisOutcome(str(analyze.get("report") or ""), analyze.get("pack_path"))
+
+
+def _analysis_runtime() -> AgentRuntime:
+    """产品侧运行时：授权浏览器与模型两项能力，状态落在 out/ui/runtime.sqlite3。"""
+    return AgentRuntime(_RUNTIME_STORE, ToolRegistry(), capabilities=("browser", "llm"))
+
+
+def do_analyze_outcome(game: str, progress=None, cancelled=None, arm: str | None = None,
+                       policy: str = "curiosity", seed: int = 20261105,
+                       runtime: AgentRuntime | None = None,
+                       resume_run_id: str | None = None) -> "AnalysisOutcome":
+    from .analyze import AnalysisOutcome
+    if runtime is not None:
+        return _analyze_dir_durable(game, runtime=runtime, progress=progress,
+                                    cancelled=cancelled, arm=arm, policy=policy, seed=seed,
+                                    resume_run_id=resume_run_id)
+    box: dict = {}
+    report = _analyze_dir(GAMES_DIR / game, progress=progress, cancelled=cancelled, pack_box=box,
+                          arm=arm, policy=policy, seed=seed)
+    return AnalysisOutcome(report, box.get("pack_path"))
+
+
+def do_analyze(game: str, progress=None, cancelled=None, arm: str | None = None,
+               policy: str = "curiosity", seed: int = 20261105,
+               runtime: AgentRuntime | None = None,
+               resume_run_id: str | None = None) -> str:
+    return do_analyze_outcome(game, progress=progress, cancelled=cancelled,
+                              arm=arm, policy=policy, seed=seed,
+                              runtime=runtime, resume_run_id=resume_run_id).report
+
+
+def do_analyze_upload_outcome(file: str | None, url: str | None, progress=None,
+                              cancelled=None, policy: str = "curiosity",
+                              seed: int = 20261105) -> "AnalysisOutcome":
+    from .analyze import AnalysisOutcome
+    box: dict = {}
+    report = _analyze_dir_upload(file, url, progress=progress, cancelled=cancelled, pack_box=box,
+                                 policy=policy, seed=seed)
+    return AnalysisOutcome(report, box.get("pack_path"))
+
+
+def _analyze_dir_upload(file: str | None, url: str | None, progress=None,
+                        cancelled=None, pack_box: dict | None = None,
+                        policy: str = "curiosity", seed: int = 20261105) -> str:
+    import tempfile
+
+    if cancelled is not None and cancelled():
+        return "已取消"
+    url = (url or "").strip()
+    if file is None and not url:
         return "请上传游戏 HTML/zip，或填写游戏 URL。"
-    if not (up / "index.html").exists():
-        found = sorted(up.rglob("index.html"))
-        if found:
-            return _analyze_dir(found[0].parent)
-        return "❌ 上传内容里找不到 index.html。"
-    return _analyze_dir(up)
+    staging = WORK / "uploads"
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=staging) as directory:
+        up = pathlib.Path(directory)
+        try:
+            if file is not None:
+                stage_upload(pathlib.Path(file), up, cancelled=cancelled)
+            else:
+                (up / "index.html").write_bytes(fetch_public_html(url, cancelled=cancelled))
+            index = entry_point(up)
+        except WorkerCancelled:
+            return "已取消"
+        except UploadError as exc:
+            return f"❌ {exc}"
+        except OSError:
+            return "❌ 游戏文件无法读取，请重新上传。"
+        return _analyze_dir(up, uploaded_entry=index, progress=progress,
+                            cancelled=cancelled, pack_box=pack_box,
+                            policy=policy, seed=seed)
+
+
+def do_analyze_upload(file: str | None, url: str | None, progress=None, cancelled=None,
+                      policy: str = "curiosity", seed: int = 20261105) -> str:
+    return do_analyze_upload_outcome(file, url, progress=progress, cancelled=cancelled,
+                                     policy=policy, seed=seed).report
+
+
+def _run_choices() -> list[tuple[str, str]]:
+    return [
+        (f"{record.started_at[11:19]} · {record.game} · {record.status}", record.run_id)
+        for record in _RUN_STORE.list(20)
+    ]
+
+
+def _timeline_html(record) -> str:
+    if record is None:
+        return "<div class='panel'><p>暂无运行记录；发送一次分析后在这里查看。</p></div>"
+    rows = "".join(
+        f"<li><b>{html.escape(event.title.replace('`', ''))}</b>"
+        f"<span class='muted'> · {html.escape(event.kind)}</span></li>"
+        for event in record.events
+    )
+    summary = (record.summary or "无摘要").splitlines()[0].lstrip("# ").strip()
+    return (
+        "<div class='panel'><h3>运行时间线</h3>"
+        f"<p class='muted'>{html.escape(record.game)} · {html.escape(record.status)}"
+        f" · {html.escape(summary)}</p>"
+        f"<ul>{rows or '<li>暂无事件</li>'}</ul>"
+        f"<p class='muted'>复现包：{html.escape(record.pack_path or '未生成')}</p></div>"
+    )
+
+
+def _comparison_html(a, b) -> str:
+    if a is None or b is None:
+        return "<div class='panel'><p>请选择两次已完成的运行进行对比。</p></div>"
+    delta = RunStore.compare_records(a, b)
+
+    def value(raw, suffix: str = "", percent: bool = False) -> str:
+        if raw is None:
+            return "未采集"
+        return f"{raw:.1%}" if percent else f"{raw}{suffix}"
+
+    rows = [
+        ("缺陷数", value(delta["defects_a"]), value(delta["defects_b"])),
+        ("状态数", value(delta["states_a"]), value(delta["states_b"])),
+        ("探测深度", value(delta["horizon_a"]), value(delta["horizon_b"])),
+        ("覆盖率", value(delta["coverage_a"], percent=True), value(delta["coverage_b"], percent=True)),
+        ("耗时", value(delta["wall_ms_a"], " ms"), value(delta["wall_ms_b"], " ms")),
+        ("Token", value(delta["tokens_a"]), value(delta["tokens_b"])),
+        ("成本", value(delta["cost_a"]), value(delta["cost_b"])),
+        ("结论", delta["summary_a"] or "未采集", delta["summary_b"] or "未采集"),
+    ]
+    body = "".join(
+        f"<tr><th>{html.escape(label)}</th><td>{html.escape(str(left))}</td>"
+        f"<td>{html.escape(str(right))}</td></tr>"
+        for label, left, right in rows
+    )
+    conclusion = "结论一致" if delta["summary_a"] == delta["summary_b"] else "结论有变化"
+    return (
+        "<div class='panel comparison'><table><thead><tr><th>指标</th>"
+        f"<th>运行 A · {html.escape(a.game)} · seed={a.seed}</th>"
+        f"<th>运行 B · {html.escape(b.game)} · seed={b.seed}</th>"
+        f"</tr></thead><tbody>{body}</tbody></table>"
+        f"<p class='muted'>缺陷变化 {delta['defects']:+d} · {conclusion}</p></div>"
+    )
+
+
+def _event_message(event: dict) -> str:
+    kind = event.get("type")
+    if kind == "browser_started":
+        return "🌐 浏览器已启动，开始试玩。"
+    if kind == "waiting_browser":
+        return "正在等待浏览器资源…"
+    if kind == "step":
+        return (f"第 {event['step']} 步：`{event['action']}` · "
+                f"状态 `{event['hash'][:12]}…` · {'新状态' if event['new'] else '状态未变'}")
+    if kind == "probe":
+        return f"🔎 第 {event['step']} 步触发可达性探测。"
+    if kind == "defect":
+        return f"🔴 第 {event['step']} 步发现 `{event['kind']}`。"
+    if kind == "stage":
+        return "📦 已暂存上传内容，准备隔离试玩。"
+    if kind == "trial_started":
+        return "🧪 正在隔离环境试玩…"
+    if kind == "read_sources":
+        return "📖 正在读取源码与结构…"
+    if kind == "llm_started":
+        return "AI 正在生成体检建议与优化方案…"
+    if kind == "critic_review":
+        status = event.get("status")
+        accepted, rejected = event.get("accepted", 0), event.get("rejected", 0)
+        if status == "passed":
+            return f"Critic 已复核：{accepted} 条建议的引用均可核验。"
+        if status == "revised":
+            return f"Critic 已复核：采纳 {accepted} 条，丢弃 {rejected} 条无法核验的建议。"
+        if status == "blocked":
+            return "Critic 已复核：没有可核验建议可展示。"
+        if status == "no_suggestions":
+            return "Critic 已复核：本次无建议可复核。"
+        return "Critic 未执行：模型建议不可用。"
+    if kind == "episode_done":
+        return (f"🏁 试玩结束：{event.get('steps')} 步 / "
+                f"{event.get('distinct_states')} 状态 / {event.get('wall_ms')} ms")
+    if kind == "trial_done":
+        outcome = "到达胜利结局" if event.get("reached_win") else "未到达胜利结局"
+        return (f"🧪 隔离试玩结束：{event.get('steps', 0)} 步 / "
+                f"{event.get('distinct_states', 0)} 状态 / {outcome}，开始整理结果。")
+    if kind == "report_done":
+        return "✅ 报告已生成。"
+    if kind == "busy":
+        return "上一条分析还在运行，请等它完成后再发送。"
+    return f"… {kind}"
+
+
+@_thread_affine
+def stream_action(kind: str, game: str, file: str | None, url: str | None,
+                  history: list | None, state: dict | None, session_key: str | None = None,
+                  _stream_cancel: threading.Event | None = None,
+                  arm: str | None = None, policy: str = "curiosity",
+                  seed: int = 20261105):
+    seed = 20261105 if seed is None else int(seed)
+    history = list(history or [])
+    state = dict(state or {})
+    state.pop("_pack_path", None)
+    chat_id = session_key or state.setdefault("_chat_id", uuid.uuid4().hex)
+    events: queue.Queue = queue.Queue()
+    label = "分析当前选中的游戏" if kind == "analyze" else "分析上传的游戏"
+    global _CHAT_TASK_OWNER, _CHAT_TASK_WORKER
+    with _CHAT_STATE_LOCK:
+        canonical = _CHAT_CANONICAL_HISTORIES.get(chat_id)
+        if canonical is not None:
+            history = list(canonical)
+        acquired = _CHAT_TASK_LOCK.acquire(blocking=False)
+        if not acquired:
+            # 页面关闭后旧生成器可能来不及走 finally：worker 已结束却没有释放
+            # 全局锁。此时静默 return 会让新会话永远看不到任何输出。
+            owner, worker = _CHAT_TASK_OWNER, _CHAT_TASK_WORKER
+            if (owner is not None and owner != chat_id
+                    and worker is not None and not worker.is_alive()):
+                try:
+                    _CHAT_TASK_LOCK.release()
+                except RuntimeError:
+                    pass
+                _CHAT_TASK_OWNER = _CHAT_TASK_WORKER = None
+                acquired = _CHAT_TASK_LOCK.acquire(blocking=False)
+        if not acquired:
+            active_events = _CHAT_ACTIVE_EVENTS.get(chat_id)
+            if active_events is not None:
+                active_events.put({"type": "busy"})
+            else:
+                history.append({"role": "assistant", "content": "上一条分析还在运行，请等它完成后再发送。"})
+                _store_canonical_history(chat_id, history)
+                yield history, state
+            return
+        _CHAT_TASK_OWNER = chat_id
+        _CHAT_OUTPUT_EPOCHS[chat_id] = _CHAT_OUTPUT_EPOCHS.get(chat_id, 0) + 1
+        _CHAT_ACTIVE_HISTORIES[chat_id] = history
+        _CHAT_ACTIVE_EVENTS[chat_id] = events
+    if not acquired:
+        with _chat_publish_lock(chat_id):
+            history.append({"role": "user", "content": label})
+            history.append({"role": "assistant", "content": "上一条分析还在运行，请等它完成后再发送。"})
+            _store_canonical_history(chat_id, history)
+            yield history, state
+        return
+    turn_start = len(history)
+    result_box: dict[str, Any] = {}
+    cancel_event = _stream_cancel or threading.Event()
+    with _CHAT_STATE_LOCK:
+        _CHAT_CANCEL_EVENTS[chat_id] = cancel_event
+    thread = None
+    started = False
+    released = False
+    release_guard = threading.Lock()
+    busy_seen = False
+
+    run_record = None
+    run_seq = 0
+
+    def emit(event: dict) -> None:
+        nonlocal run_seq
+        if not cancel_event.is_set():
+            if event.get("type") != "metric":
+                events.put(event)
+            if run_record is not None:
+                _RUN_STORE.append(run_record.run_id, RunEvent(
+                    run_seq, time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    str(event.get("type", "event")), _event_message(event),
+                    event, None,
+                ))
+                run_seq += 1
+
+    def release_lock() -> None:
+        nonlocal released
+        with release_guard:
+            if released:
+                return
+            released = True
+        global _CHAT_TASK_OWNER, _CHAT_TASK_WORKER
+        try:
+            _CHAT_TASK_LOCK.release()
+        except RuntimeError:
+            pass
+        _CHAT_TASK_OWNER = _CHAT_TASK_WORKER = None
+
+    def release_after_worker() -> None:
+        thread.join()
+        release_lock()
+
+    def publish() -> None:
+        _store_canonical_history(chat_id, history)
+
+    def refresh_from_canonical() -> None:
+        with _CHAT_STATE_LOCK:
+            canonical = _CHAT_CANONICAL_HISTORIES.get(chat_id)
+            if canonical is not None:
+                history[:] = canonical
+
+    def refresh_final_snapshot() -> None:
+        while True:
+            with _CHAT_STATE_LOCK:
+                before = _CHAT_OUTPUT_EPOCHS.get(chat_id, 0)
+            refresh_from_canonical()
+            with _CHAT_STATE_LOCK:
+                if _CHAT_OUTPUT_EPOCHS.get(chat_id, 0) == before:
+                    return
+
+    def finish() -> None:
+        nonlocal busy_seen
+        with _CHAT_STATE_LOCK:
+            while not busy_seen:
+                try:
+                    event = events.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(event, dict) and event.get("type") == "busy":
+                    busy_seen = True
+            current_turn_has_busy = any(
+                message.get("content") == _event_message({"type": "busy"})
+                for message in history[turn_start:]
+            )
+            if busy_seen and not current_turn_has_busy:
+                history.append({"role": "assistant", "content": _event_message({"type": "busy"})})
+            publish()
+            if _CHAT_ACTIVE_HISTORIES.get(chat_id) is history:
+                _CHAT_ACTIVE_HISTORIES.pop(chat_id, None)
+            if _CHAT_ACTIVE_EVENTS.get(chat_id) is events:
+                _CHAT_ACTIVE_EVENTS.pop(chat_id, None)
+        release_lock()
+
+    def job() -> None:
+        nonlocal run_record
+        global _LAST_PACK_PATH
+        _LAST_PACK_PATH = None
+        run_record = _RUN_STORE.create(game if kind == "analyze" else "upload", seed)
+        state["_run_id"] = run_record.run_id
+        try:
+            if kind == "analyze":
+                report = do_analyze(game, progress=emit, cancelled=cancel_event.is_set,
+                                    arm=arm, policy=policy, seed=seed,
+                                    runtime=_analysis_runtime())
+            else:
+                report = do_analyze_upload(file, url, progress=emit, cancelled=cancel_event.is_set,
+                                           policy=policy, seed=seed)
+            from .analyze import AnalysisOutcome
+            result_box["outcome"] = AnalysisOutcome(report, _LAST_PACK_PATH)
+            status = "cancelled" if cancel_event.is_set() or report == "已取消" else "succeeded"
+            _RUN_STORE.finish(run_record.run_id, status, report[:400], _LAST_PACK_PATH)
+        except Exception as exc:  # noqa: BLE001 - 事件流不能把后台异常吞成空白
+            result_box["error"] = f"{type(exc).__name__}: {exc}"[:200]
+            if run_record is not None:
+                _RUN_STORE.finish(run_record.run_id, "failed", result_box["error"])
+        finally:
+            events.put(None)
+            if cancel_event.is_set():
+                release_lock()
+
+    try:
+        with _chat_publish_lock(chat_id):
+            history.append({"role": "user", "content": label})
+            publish()
+            yield history, state
+        thread = threading.Thread(target=job, daemon=True)
+        _CHAT_TASK_WORKER = thread
+        try:
+            thread.start()
+            started = True
+        except Exception as exc:  # noqa: BLE001 - 启动失败也要在对话里明确反馈
+            history.append({"role": "assistant", "content": f"❌ 无法启动分析任务：{exc}"})
+            finish()
+            with _chat_publish_lock(chat_id):
+                refresh_final_snapshot()
+                yield history, state
+            return
+        last_update = time.monotonic()
+        while True:
+            try:
+                event = events.get(timeout=0.2)
+            except queue.Empty:
+                if not thread.is_alive():
+                    break
+                if time.monotonic() - last_update >= _CHAT_HEARTBEAT_SECONDS:
+                    with _chat_publish_lock(chat_id):
+                        history.append({"role": "assistant", "content": "AI 仍在分析，请稍候…"})
+                        last_update = time.monotonic()
+                        publish()
+                        yield history, state
+                continue
+            if event is None:
+                break
+            if event.get("type") == "busy":
+                busy_seen = True
+            with _chat_publish_lock(chat_id):
+                history.append({"role": "assistant", "content": _event_message(event)})
+                last_update = time.monotonic()
+                publish()
+                yield history, state
+        if started:
+            thread.join()
+        if "error" in result_box:
+            history.append({"role": "assistant", "content": f"❌ {result_box['error']}"})
+        else:
+            outcome = result_box["outcome"]
+            history.append({"role": "assistant", "content": outcome.report})
+            state["_pack_path"] = outcome.pack_path
+        finish()
+        with _chat_publish_lock(chat_id):
+            refresh_final_snapshot()
+            yield history, state
+    finally:
+        cancel_event.set()
+        if started and thread.is_alive():
+            try:
+                threading.Thread(target=release_after_worker, daemon=True).start()
+            except Exception:
+                pass
+        else:
+            release_lock()
+        with _CHAT_STATE_LOCK:
+            if _CHAT_ACTIVE_HISTORIES.get(chat_id) is history:
+                _CHAT_ACTIVE_HISTORIES.pop(chat_id, None)
+            if _CHAT_ACTIVE_EVENTS.get(chat_id) is events:
+                _CHAT_ACTIVE_EVENTS.pop(chat_id, None)
+            if _CHAT_CANCEL_EVENTS.get(chat_id) is cancel_event:
+                _CHAT_CANCEL_EVENTS.pop(chat_id, None)
+
+
+def stream_action_with_pack(kind: str, game: str, file: str | None, url: str | None,
+                            history: list | None, state: dict | None,
+                            session_key: str | None = None, arm: str | None = None,
+                            policy: str = "curiosity", seed: int = 20261105):
+    for next_history, next_state in stream_action(
+            kind, game, file, url, history, state, session_key=session_key,
+            arm=arm, policy=policy, seed=seed):
+        pack_path = next_state.get("_pack_path")
+        enabled = gr.update(interactive=pack_path is not None)
+        yield next_history, next_state, pack_path, enabled, enabled
+
+
+def _stream_analyze(game, file, url, history, state, arm=None, policy="curiosity",
+                    seed=20261105, request: gr.Request | None = None):
+    yield from stream_action_with_pack("analyze", game, file, url, history, state,
+                                       session_key=request.session_hash if request else None,
+                                       arm=arm, policy=policy, seed=seed)
+
+
+def _stream_upload(game, file, url, history, state, arm=None, policy="curiosity",
+                   seed=20261105, request: gr.Request | None = None):
+    yield from stream_action_with_pack("upload", game, file, url, history, state,
+                                       session_key=request.session_hash if request else None,
+                                       arm=arm, policy=policy, seed=seed)
+
+
+def _stream_send(text, game, file, url, history, state, arm=None, policy="curiosity",
+                 seed=20261105, request: gr.Request | None = None):
+    text = (text or "").strip()
+    session_key = request.session_hash if request else None
+
+    if text == "分析当前游戏":
+        yield from stream_action_with_pack("analyze", game, file, url, history, state,
+                                           session_key=session_key, arm=arm, policy=policy,
+                                           seed=seed)
+    elif text.startswith(("http://", "https://")):
+        yield from stream_action_with_pack("upload", game, None, text, history, state,
+                                           session_key=session_key, arm=arm, policy=policy,
+                                           seed=seed)
+    elif file is not None or (url or "").strip():
+        yield from stream_action_with_pack("upload", game, file, url, history, state,
+                                           session_key=session_key, arm=arm, policy=policy,
+                                           seed=seed)
+    else:
+        yield from stream_action_with_pack("analyze", game, file, url, history, state,
+                                           session_key=session_key, arm=arm, policy=policy,
+                                           seed=seed)
+
+
+_BENCH_DOC = (
+    "## 用大白话讲，AI 能找出这 5 类问题\n\n"
+    "| 问题 | 通俗解释 | 专业代号 |\n|---|---|---|\n"
+    "| 崩溃 | 游戏直接报错 / 闪退 | `crash` |\n"
+    "| 违反规则 | 违反了游戏自己声明的规则（如血量变负） | `invariant_violation` |\n"
+    "| 卡死 | 赢不了也死不掉，像走进死胡同 | `softlock` |\n"
+    "| 赢不了 | 能到的结局全是失败，努力也没用 | `unwinnable` |\n"
+    "| 按钮没反应 | 看着能点、点了没反应，功能没接上 | `ui_dead_end` |\n\n"
+    "下面是给开发者看的精确判据（普通用户可跳过）。\n\n"
+    "## 缺陷分类\n\n"
+    "| kind | 判据 | 需要声明 |\n|---|---|---|\n"
+    "| `crash` | 未捕获异常 / 页面错误上升 | — |\n"
+    "| `invariant_violation` | 作者声明的不变量被违反 | `invariants()` |\n"
+    "| `softlock` | horizon 内到不了任何终局：赢不了也死不掉 | `snapshot/restore` + `key` |\n"
+    "| `unwinnable` | 可达终局全为失败 | 同上 |\n"
+    "| `ui_dead_end` | 控件可见可点，派发后指纹不变（含 40 帧二次确认），且整条 click 链上量不到监听器 | 兜底模式 |\n\n"
+    "🔴 探测被 horizon 或预算截断时**只报『该深度内未找到』，不断言『不存在赢的路径』**。\n\n"
+    "## 完整跑法\n"
+    "```bash\npython -m playtest.cli scan games/maze-exit --seeds 20261105\n"
+    "python -m playtest.cli replay out/scan/<pack>.json   # 不可复现则退出码 1，可进 CI\n"
+    "python -m benchmark.run                              # 两臂对照的基准表\n```"
+)
+
+_INTEGRATE_DOC = (
+    "## 接入：两种模式\n\n"
+    "**注册模式（实测中位数 29 行）** —— 高保真：\n"
+    "```js\nwindow.__GSPP__.register({\n"
+    "  meta: { id: 'my-game', ticksPerAction: 6 },\n"
+    "  reset: () => newGame(),\n"
+    "  read:  () => ({ level: G.level, score: G.score, hp: G.hp }),\n"
+    "  actions: () => [{ name: 'jump' }, { name: 'wait' }],\n"
+    "  apply: (a) => a.name === 'jump' && tryJump(),\n"
+    "  isOver: (s) => s.hp <= 0 || s.won, isWin: (s) => !!s.won,\n"
+    "  key: (s) => ({ level: s.level, hp: s.hp }),   // 状态等价投影\n"
+    "  snapshot: () => G.serialize(), restore: (st) => G.loadFrom(st)\n});\n```\n\n"
+    "注册块行数**已实测**：11–48 行（中位数 29），非空非注释 11–44 行；"
+    "现读 `python tools/adapter_linecount.py`（限定词不算测量，旧稿那句「约 20」已撤）。\n\n"
+    "**兜底模式（0 行）** —— 什么都没写的游戏自动降级："
+    "从可见文本、按钮 disabled 集合、输入框值、canvas 降采样像素指纹推断状态；"
+    "从可交互元素 + 常用键集推断动作。本仓库 `games/clicker-quest/` 一行协议都没接，"
+    "工具照样能发现那个没有 handler 的按钮并产出可回放复现包。\n\n"
+    "## 已知限制（诚实清单）\n"
+    "1. 虚拟时钟把时间量化到帧栅格 ⇒ 依赖真实墙钟做手感的（节拍、连招窗口）保真度下降。\n"
+    "2. `crypto.getRandomValues` 不受种子控制 ⇒ 用它随机的游戏**不可复现**，工具会明说。\n"
+    "3. WebGL canvas 像素指纹跨 GPU 未必逐位一致 ⇒ 兜底模式跨机复现强度弱于注册模式。\n"
+    "4. 可达性探测受 horizon/预算限制；截断时不下强结论。\n"
+    "5. 状态里带单调计数器又没声明 `key` 的游戏，探测会截断而非误判 —— 宁可不报也不乱报。\n"
+    "6. iframe 内游戏需把 URL 指向内层 frame；跨域 iframe 不支持。"
+)
+
+
+def _sessions_html() -> str:
+    rows = []
+    for record in _RUN_STORE.list(6):
+        rows.append(
+            f"<div class='pt-session'><span class='pt-dot'></span>"
+            f"<div><div class='pt-session-name'>{html.escape(record.game)}</div>"
+            f"<div class='pt-session-meta'>{html.escape(record.status)} · "
+            f"{html.escape(record.started_at[11:19])}</div></div></div>"
+        )
+    return "".join(rows) or "<div class='pt-session-meta'>暂无会话；发送一次分析后在这里查看。</div>"
+
+
+def _share_run(run_id: str | None) -> str:
+    if not run_id:
+        return "先完成一次分析，再分享该运行的报告与复现包。"
+    return (f"运行 `{run_id}` 的报告 / 复现包 / Issue 草稿可在「产物」「差异」页签导出；"
+            "公开分享链接以部署后的创空间地址为准，本地预览不冒充公开链接。")
+
+
+def _new_session():
+    return ([{"role": "assistant", "content": _CHAT_EMPTY_GUIDE}], None, None, "")
 
 
 def build() -> gr.Blocks:
     names = game_names()
     arms = [(lbl, val) for lst in ARMS.values() for (lbl, val) in lst]
 
-    with gr.Blocks(title="PlayTest · AI 试玩员", head=_MOBILE_HEAD) as demo:
+    with gr.Blocks(title="PlayTest · AI 试玩员", delete_cache=(300, 1800)) as demo:
         gr.HTML(_HEADER)
-        gr.HTML(_CREATOR_HERO)
-        llm_banner = gr.Markdown(_llm_banner(), elem_classes=["status-banner"])
-        with gr.Row(elem_classes=["console"]):
-            with gr.Column(scale=1, elem_classes=["rail"]):
-                gr.HTML("<div class='rail-title'>AI 体检 · 选个游戏</div>")
+        with gr.Row(elem_classes=["pt-topactions"]):
+            share_btn = gr.Button("分享", elem_classes=["pt-topbtn"])
+            top_export_btn = gr.Button("导出", variant="primary", elem_classes=["pt-topbtn"])
+        with gr.Row(elem_classes=["console", "agent-console"]):
+            with gr.Column(scale=1, elem_classes=["rail", "rail-left", "pt-sidebar"]):
+                new_session_btn = gr.Button("新建试玩", elem_classes=["pt-new"])
+                with gr.Row(elem_classes=["pt-nav"]):
+                    nav_work = gr.Button("工作台", elem_classes=["pt-navbtn"])
+                    nav_runs = gr.Button("运行历史", elem_classes=["pt-navbtn"])
+                    nav_games = gr.Button("游戏库", elem_classes=["pt-navbtn"])
+                    nav_fix = gr.Button("修复审查", elem_classes=["pt-navbtn"])
+                gr.HTML("<div class='rail-title'>最近会话</div>")
+                sessions = gr.HTML(_sessions_html(), elem_classes=["pt-sessions"])
+                gr.HTML("<div class='rail-title'>分析上下文</div>")
                 analysis_game = gr.Dropdown(["2048"] + [g for g in names if g != "2048"],
-                                            value="2048", label="分析的游戏",
+                                            value="2048", label="分析的游戏", interactive=True,
                                             info="选一个游戏让 AI 试玩＋读码分析。2048 是 MIT 精品演示，零接入即可分析。")
-                analyze_btn = gr.Button("🔍 AI 试玩分析", variant="primary", elem_classes=["step-btn", "step-1"])
-                gr.HTML("<div class='rail-title'>上传你的游戏 · 开发中也可以</div>")
+                gr.HTML("<div class='rail-title'>高级选项 · 臂/策略/种子</div>")
+                arm = gr.Dropdown(arms, value="?maxgap=6", label="缺陷臂", interactive=True,
+                                  info="要不要故意埋个 bug 来演示？「有缺陷臂」=已埋 bug，看 AI 能否找出；「干净臂」=正常游戏，AI 应报告没问题。")
+                policy = gr.Dropdown(sorted(POLICIES), value="curiosity", label="策略", interactive=True,
+                                     info="AI 用什么思路玩：curiosity 好奇探索（推荐）· clue 按线索 · random 随机 · llm 靠大模型（需配置端点）。")
+                seed = gr.Number(value=20261105, precision=0, label="随机种子", interactive=True,
+                                 info="重玩编号：同一数字=同一种玩法可精确重放；换个数字=换种玩法再找。")
+                gr.HTML("<div class='rail-title'>上传你的游戏</div>")
                 upload_file = gr.File(label="游戏 HTML 或 zip", file_types=[".html", ".zip"],
                                       file_count="single")
                 upload_url = gr.Textbox(label="或游戏 URL", placeholder="https://你的游戏地址")
-                upload_btn = gr.Button("📤 上传并分析", elem_classes=["step-btn", "step-2"])
-            with gr.Column(scale=3, elem_classes=["stage-col"]):
-                analysis_report = gr.Markdown(
-                    "点左边 **🔍 AI 试玩分析**，AI 会玩一遍＋读码，给出人话体检报告（优化建议＋报错修复）。",
-                    elem_classes=["panel"])
-        gr.HTML("<div class='rail-title' style='margin:20px 0 10px'>开发者模式 · 完整复现闭环</div>")
-        gr.HTML(_GUIDE)
-        with gr.Row(elem_classes=["console"]):
-            with gr.Column(scale=1, elem_classes=["rail"]):
-                gr.HTML("<div class='rail-title'>一键演示 · 点一下选好场景</div>")
-                preset_hint = gr.Markdown("不知道选什么？点下面任一演示，再点 **① 开始试玩**。",
+                upload_btn = gr.Button("上传并分析", elem_classes=["step-btn", "step-2"])
+                gr.HTML("<div class='rail-title'>演示场景</div>")
+                preset_hint = gr.Markdown("点下面任一演示，再在对话里输入「分析当前游戏」。",
                                           elem_classes=["preset-hint"])
                 preset_btns = []
                 for label, g, a, p, s, hint in _PRESETS:
                     preset_btns.append((gr.Button(label, elem_classes=["preset-btn"]), (g, a, p, s, hint)))
-                gr.HTML("<div class='rail-title'>自定义 · 控制台</div>")
-                game = gr.Dropdown(names, value=names[0] if names else None, label="夹具游戏",
-                                   info="选一个要体检的小游戏（内置演示游戏，都是真实可玩的网页游戏）。")
-                arm = gr.Dropdown(arms, value="?maxgap=6", label="缺陷臂",
-                                  info="要不要故意埋个 bug 来演示？「有缺陷臂」=已埋 bug，看 AI 能否找出；「干净臂」=正常游戏，AI 应报告没问题。")
-                policy = gr.Dropdown(sorted(POLICIES), value="curiosity", label="策略",
-                                     info="AI 用什么思路玩：curiosity 好奇探索（推荐）· clue 按线索 · random 随机 · llm 靠大模型（需配置端点）。")
-                seed = gr.Number(value=20261105, precision=0, label="随机种子",
-                                 info="重玩编号：同一数字=同一种玩法可精确重放；换个数字=换种玩法再找。")
-                gr.HTML("<div class='rail-title'>三步闭环 · 跟着点</div>")
-                scan_btn = gr.Button("① 开始试玩", variant="primary", elem_classes=["step-btn", "step-1"])
-                replay_btn = gr.Button("② 一键复现", elem_classes=["step-btn", "step-2"])
-                fix_btn = gr.Button("③ 自动修复", elem_classes=["step-btn", "step-3"])
-            with gr.Column(scale=3, elem_classes=["stage-col"]):
-                embed = gr.HTML(_EMPTY_STATE, label="游戏画面", elem_classes=["stage"])
-                verdict = gr.Markdown("", elem_classes=["panel"])
-                with gr.Accordion("开发者细节（原始状态 / 决策流 / 技术披露）", open=False):
-                    state_tbl = gr.Markdown("", elem_classes=["panel"])
-                    stream = gr.Markdown("", elem_classes=["panel"])
-
-        with gr.Tabs(elem_classes=["console-tabs"]):
-            with gr.Tab("复现包"):
+            with gr.Column(scale=4, elem_classes=["stage-col", "chat-core"]):
+                chat_state = gr.State({})
                 pack_state = gr.State(None)
-                pack_out = gr.File(label="下载的复现包")
-                paste = gr.Textbox(label="或粘贴一份复现包 JSON", lines=6, placeholder='{ "schema": "gspp/repro/1", ... }')
-                replay_md = gr.Markdown("", elem_classes=["panel"])
-                replay_json = gr.JSON(label="verification")
-            with gr.Tab("修复补丁"):
-                gr.Markdown(
-                    "配了推理端点时补丁由模型生成；**没配时由这里人工提供**，"
-                    "此时界面会明确标注『补丁来自人工』，不会把人的成绩记到模型头上。",
-                    elem_classes=["panel"])
-                old = gr.Textbox(label="old（必须逐字来自源码且全文只出现一次）", lines=3,
-                                 value="var gap = i === 0 ? 0 : 1 + Math.floor(Math.random() * G.maxGap);")
-                new = gr.Textbox(label="new", lines=3,
-                                 value="var gap = i === 0 ? 0 : 1 + Math.floor(Math.random() * Math.min(G.maxGap, G.reach));")
-                fix_md = gr.Markdown("", elem_classes=["panel"])
-                fix_json = gr.JSON(label="fix result")
-            with gr.Tab("基准与判据"):
-                gr.Markdown(
-                    "## 用大白话讲，AI 能找出这 5 类问题\n\n"
-                    "| 问题 | 通俗解释 | 专业代号 |\n|---|---|---|\n"
-                    "| 崩溃 | 游戏直接报错 / 闪退 | `crash` |\n"
-                    "| 违反规则 | 违反了游戏自己声明的规则（如血量变负） | `invariant_violation` |\n"
-                    "| 卡死 | 赢不了也死不掉，像走进死胡同 | `softlock` |\n"
-                    "| 赢不了 | 能到的结局全是失败，努力也没用 | `unwinnable` |\n"
-                    "| 按钮没反应 | 看着能点、点了没反应，功能没接上 | `ui_dead_end` |\n\n"
-                    "下面是给开发者看的精确判据（普通用户可跳过）。\n\n"
-                    "## 缺陷分类\n\n"
-                    "| kind | 判据 | 需要声明 |\n|---|---|---|\n"
-                    "| `crash` | 未捕获异常 / 页面错误上升 | — |\n"
-                    "| `invariant_violation` | 作者声明的不变量被违反 | `invariants()` |\n"
-                    "| `softlock` | horizon 内到不了任何终局：赢不了也死不掉 | `snapshot/restore` + `key` |\n"
-                    "| `unwinnable` | 可达终局全为失败 | 同上 |\n"
-                    "| `ui_dead_end` | 控件可见可点，派发后指纹不变（含 40 帧二次确认），且整条 click 链上量不到监听器 | 兜底模式 |\n\n"
-                    "🔴 探测被 horizon 或预算截断时**只报『该深度内未找到』，不断言『不存在赢的路径』**。\n\n"
-                    "## 完整跑法\n"
-                    "```bash\npython -m playtest.cli scan games/maze-exit --seeds 20261105\n"
-                    "python -m playtest.cli replay out/scan/<pack>.json   # 不可复现则退出码 1，可进 CI\n"
-                    "python -m benchmark.run                              # 两臂对照的基准表\n```",
-                    elem_classes=["panel"])
-                gr.Markdown(_llm_banner(), elem_classes=["status-banner"])
-            with gr.Tab("接入与限制"):
-                gr.Markdown(
-                    "## 接入：两种模式\n\n"
-                    "**注册模式（实测中位数 29 行）** —— 高保真：\n"
-                    "```js\nwindow.__GSPP__.register({\n"
-                    "  meta: { id: 'my-game', ticksPerAction: 6 },\n"
-                    "  reset: () => newGame(),\n"
-                    "  read:  () => ({ level: G.level, score: G.score, hp: G.hp }),\n"
-                    "  actions: () => [{ name: 'jump' }, { name: 'wait' }],\n"
-                    "  apply: (a) => a.name === 'jump' && tryJump(),\n"
-                    "  isOver: (s) => s.hp <= 0 || s.won, isWin: (s) => !!s.won,\n"
-                    "  key: (s) => ({ level: s.level, hp: s.hp }),   // 状态等价投影\n"
-                    "  snapshot: () => G.serialize(), restore: (st) => G.loadFrom(st)\n});\n```\n\n"
-                    "注册块行数**已实测**：11–48 行（中位数 29），非空非注释 11–44 行；"
-                    "现读 `python tools/adapter_linecount.py`（限定词不算测量，旧稿那句「约 20」已撤）。\n\n"
-                    "**兜底模式（0 行）** —— 什么都没写的游戏自动降级："
-                    "从可见文本、按钮 disabled 集合、输入框值、canvas 降采样像素指纹推断状态；"
-                    "从可交互元素 + 常用键集推断动作。本仓库 `games/clicker-quest/` 一行协议都没接，"
-                    "工具照样能发现那个没有 handler 的按钮并产出可回放复现包。\n\n"
-                    "## 已知限制（诚实清单）\n"
-                    "1. 虚拟时钟把时间量化到帧栅格 ⇒ 依赖真实墙钟做手感的（节拍、连招窗口）保真度下降。\n"
-                    "2. `crypto.getRandomValues` 不受种子控制 ⇒ 用它随机的游戏**不可复现**，工具会明说。\n"
-                    "3. WebGL canvas 像素指纹跨 GPU 未必逐位一致 ⇒ 兜底模式跨机复现强度弱于注册模式。\n"
-                    "4. 可达性探测受 horizon/预算限制；截断时不下强结论。\n"
-                    "5. 状态里带单调计数器又没声明 `key` 的游戏，探测会截断而非误判 —— 宁可不报也不乱报。\n"
-                    "6. iframe 内游戏需把 URL 指向内层 frame；跨域 iframe 不支持。",
-                    elem_classes=["panel"])
+                chatbot = gr.Chatbot(
+                    [{"role": "assistant", "content": _CHAT_EMPTY_GUIDE}],
+                    label="AI 试玩对话", height=600, elem_classes=["panel"],
+                    sanitize_html=True, allow_tags=False)
+                chat_input = gr.Textbox(placeholder="输入“分析当前游戏”，或粘贴游戏 URL 后回车…",
+                                        show_label=False, elem_id="chat-input")
+                send_btn = gr.Button("开始分析", variant="primary", elem_classes=["chat-send"])
+            with gr.Column(scale=1, elem_classes=["rail", "rail-right", "pt-inspector"]):
+                replay_btn = gr.Button("复现", elem_classes=["step-btn", "step-2"], interactive=False)
+                fix_btn = gr.Button("修复", elem_classes=["step-btn", "step-3"], interactive=False)
+                with gr.Tabs(elem_classes=["pt-inspector-tabs"]) as inspector:
+                    with gr.Tab("运行"):
+                        llm_banner = gr.Markdown(_llm_banner(), elem_classes=["status-banner"])
+                        embed = gr.HTML(_EMPTY_STATE, label="游戏画面", elem_classes=["stage"])
+                        verdict = gr.Markdown("", elem_classes=["panel"])
+                        run_history = gr.Dropdown(_run_choices(), label="最近运行", interactive=True)
+                        timeline = gr.HTML(_timeline_html(None), elem_classes=["panel"])
+                        export_btn = gr.Button("导出报告", elem_classes=["step-btn", "step-2"])
+                        export_md = gr.File(label="Markdown 报告", interactive=False)
+                        export_json = gr.File(label="JSON 报告", interactive=False)
+                        export_md.GRADIO_CACHE = str(WORK / "exports")
+                        export_json.GRADIO_CACHE = str(WORK / "exports")
+                        share_md = gr.Markdown("", elem_classes=["panel"])
+                        with gr.Accordion("开发者细节（原始状态 / 决策流 / 技术披露）", open=False):
+                            state_tbl = gr.Markdown("", elem_classes=["panel"])
+                            stream = gr.Markdown("", elem_classes=["panel"])
+                    with gr.Tab("产物"):
+                        pack_out = gr.File(label="下载的复现包", interactive=False)
+                        pack_out.GRADIO_CACHE = str(WORK / "packs")
+                        paste = gr.Textbox(label="或粘贴一份复现包 JSON", lines=6,
+                                           placeholder='{ "schema": "gspp/repro/1", ... }')
+                        replay_md = gr.Markdown("", elem_classes=["panel"])
+                        replay_json = gr.JSON(label="verification")
+                        gr.Markdown(
+                            "配了推理端点时补丁由模型生成；**没配时由这里人工提供**，"
+                            "此时界面会明确标注『补丁来自人工』，不会把人的成绩记到模型头上。",
+                            elem_classes=["panel"])
+                        old = gr.Textbox(label="old（必须逐字来自源码且全文只出现一次）", lines=3,
+                                         elem_id="fix-old",
+                                         value="var gap = i === 0 ? 0 : 1 + Math.floor(Math.random() * G.maxGap);")
+                        new = gr.Textbox(label="new", lines=3, elem_id="fix-new",
+                                         value="var gap = i === 0 ? 0 : 1 + Math.floor(Math.random() * Math.min(G.maxGap, G.reach));")
+                        approval_md = gr.Markdown("", elem_classes=["panel"])
+                        approval_state = gr.State(None)
+                        approve_btn = gr.Button("批准补丁", elem_classes=["step-btn", "step-3"],
+                                                interactive=False)
+                        reject_btn = gr.Button("拒绝", elem_classes=["step-btn", "step-2"],
+                                               interactive=False)
+                        fix_md = gr.Markdown("", elem_classes=["panel"])
+                        fix_json = gr.JSON(label="fix result")
+                    with gr.Tab("差异"):
+                        compare_a = gr.Dropdown(_run_choices(), label="对比 A", interactive=True)
+                        compare_b = gr.Dropdown(_run_choices(), label="对比 B", interactive=True)
+                        compare_btn = gr.Button("对比两次运行", elem_classes=["step-btn", "step-2"])
+                        comparison = gr.HTML(_comparison_html(None, None), elem_classes=["panel"])
+                        issue_btn = gr.Button("导出 Issue 草稿", elem_classes=["step-btn", "step-2"])
+                        issue_md = gr.Markdown("", elem_classes=["panel"])
+                        issue_file = gr.File(label="GitHub Issue 草稿", interactive=False)
+                        issue_file.GRADIO_CACHE = str(WORK / "exports")
+                    with gr.Tab("文档"):
+                        gr.Markdown(_BENCH_DOC, elem_classes=["panel"])
+                        gr.Markdown(_INTEGRATE_DOC, elem_classes=["panel"])
+                        gr.Markdown(_llm_banner(), elem_classes=["status-banner"])
+
         gr.Markdown(_static_evidence(), elem_classes=["panel", "evidence"])
         gr.HTML("<div class='pt-footer'>PlayTest · 录屏不是证据，可复现才是 · MIT · evidence/corpus.json 现读</div>")
 
-        analyze_btn.click(do_analyze, [analysis_game], [analysis_report])
-        upload_btn.click(do_analyze_upload, [upload_file, upload_url], [analysis_report])
-        scan_btn.click(do_scan, [game, arm, policy, seed], [embed, verdict, state_tbl, stream, pack_state]) \
-            .then(lambda p: gr.update(value=p) if p else gr.update(), pack_state, pack_out)
+        def checked_upload_path(value: str | pathlib.Path) -> str:
+            root = pathlib.Path(upload_file.GRADIO_CACHE).resolve()
+            path = pathlib.Path(value)
+            if path.is_absolute() and path.is_relative_to(root) and ".." not in path.parts:
+                if str(path) in demo.upload_file_set or path in demo.upload_file_set:
+                    resolved = path.resolve()
+                    if resolved.is_relative_to(root) and resolved.is_file():
+                        return str(resolved)
+            raise gr.Error("文件不在本次应用的上传缓存中，请重新上传。")
+
+        # Gradio moves FileData into its cache before it invokes the event function.
+        async def intake(value: str | pathlib.Path | None) -> str | None:
+            return None if value is None else checked_upload_path(value)
+
+        upload_file.async_move_resource_to_block_cache = intake
+
+        def refresh_runs():
+            choices = _run_choices()
+            latest = choices[0][1] if choices else None
+            return (
+                gr.update(choices=choices, value=latest),
+                _timeline_html(_RUN_STORE.get(latest) if latest else None),
+                gr.update(choices=choices),
+                gr.update(choices=choices),
+            )
+
+        def show_run(run_id):
+            return _timeline_html(_RUN_STORE.get(run_id) if run_id else None)
+
+        def compare_runs(run_a, run_b):
+            return _comparison_html(_RUN_STORE.get(run_a), _RUN_STORE.get(run_b))
+
+        def export_run(run_id):
+            record = _RUN_STORE.get(run_id) if run_id else None
+            if record is None:
+                records = _RUN_STORE.list(1)
+                record = records[0] if records else None
+            if record is None:
+                return None, None
+            markdown, payload = write_export(record, WORK)
+            return str(markdown), str(payload)
+
+        def export_issue(run_id):
+            record = _RUN_STORE.get(run_id) if run_id else None
+            if record is None:
+                records = _RUN_STORE.list(1)
+                record = records[0] if records else None
+            if record is None:
+                return "请选择一次运行。", None
+            pack = None
+            if record.pack_path:
+                try:
+                    pack = json.loads(pathlib.Path(record.pack_path).read_text(encoding="utf-8"))
+                    validate_pack(pack)
+                except (OSError, ValueError, PackValidationError):
+                    pack = None
+            path = write_issue(record, pack, WORK)
+            return render_issue(record, pack), str(path)
+
+        chat_event = {"trigger_mode": "multiple", "concurrency_limit": None}
+        chat_outputs = [chatbot, chat_state, pack_state, replay_btn, fix_btn]
+        upload_btn.click(_stream_upload, [analysis_game, upload_file, upload_url, chatbot, chat_state,
+                                          arm, policy, seed],
+                         chat_outputs, **chat_event) \
+            .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
+            .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+        send_btn.click(_stream_send, [chat_input, analysis_game, upload_file, upload_url, chatbot, chat_state,
+                                      arm, policy, seed],
+                       chat_outputs, js=_CLEAR_CHAT_INPUT_JS, **chat_event) \
+            .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
+            .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+        chat_input.submit(_stream_send, [chat_input, analysis_game, upload_file, upload_url, chatbot, chat_state,
+                                         arm, policy, seed],
+                          chat_outputs, js=_CLEAR_CHAT_INPUT_JS, **chat_event) \
+            .then(lambda p: p if p else gr.skip(), pack_state, pack_out) \
+            .then(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+        run_history.change(show_run, [run_history], [timeline])
+        run_history.change(lambda: _sessions_html(), None, [sessions])
+        export_btn.click(export_run, [run_history], [export_md, export_json])
+        top_export_btn.click(export_run, [run_history], [export_md, export_json])
+        share_btn.click(_share_run, [run_history], [share_md])
+        new_session_btn.click(_new_session, None, [chatbot, pack_state, approval_state, verdict])
+        nav_work.click(lambda: gr.Tabs(selected=0), None, [inspector])
+        nav_runs.click(lambda: gr.Tabs(selected=0), None, [inspector])
+        nav_games.click(lambda: gr.Tabs(selected=3), None, [inspector])
+        nav_fix.click(lambda: gr.Tabs(selected=1), None, [inspector])
+        compare_btn.click(compare_runs, [compare_a, compare_b], [comparison])
+        issue_btn.click(export_issue, [run_history], [issue_md, issue_file])
         replay_btn.click(do_replay, [pack_state, paste], [replay_md, replay_json])
-        fix_btn.click(do_fix, [game, pack_state, old, new], [fix_md, fix_json])
+        fix_btn.click(propose_fix, [analysis_game, pack_state, old, new, fix_json],
+                      [approval_md, approval_state, approve_btn, reject_btn],
+                      concurrency_id="fix-output", concurrency_limit=1)
+        approve_btn.click(apply_fix, [analysis_game, pack_state, approval_state, fix_json, verdict],
+                          [fix_md, fix_json, approval_md, approve_btn, reject_btn, approval_state, verdict],
+                          concurrency_id="fix-output", concurrency_limit=1)
+        pack_state.change(
+            _reset_fix_outputs, [pack_state],
+            [fix_json, fix_md, approval_md, approval_state, approve_btn, reject_btn, verdict],
+            concurrency_id="fix-output", concurrency_limit=1,
+        )
+        reject_btn.click(reject_fix, [approval_state, pack_state],
+                         [approval_md, approval_state, approve_btn, reject_btn],
+                         concurrency_id="fix-output", concurrency_limit=1)
         for btn, (g, a, p, s, hint) in preset_btns:
             btn.click(lambda g=g, a=a, p=p, s=s, hint=hint: _apply_preset(g, a, p, s, hint),
-                      None, [game, arm, policy, seed, preset_hint])
+                      None, [analysis_game, arm, policy, seed, preset_hint])
+        # 下拉与时间线在建服时只是快照；新页面加载必须重读 RunStore，
+        # 否则对比选择会停在服务启动那一刻的历史（容器里只有 1 条）。
+        demo.load(refresh_runs, None, [run_history, timeline, compare_a, compare_b])
+        demo.load(lambda: _sessions_html(), None, [sessions])
     return demo
 
 
-def launch(server_name: str = "0.0.0.0", server_port: int = 7860) -> None:
-    build().launch(server_name=server_name, server_port=server_port,
-                   theme=_theme(), css=_CSS, allowed_paths=[str(GAMES_DIR)])
+class _DownloadGuard:
+    def __init__(self, app, roots):
+        self.app = app
+        self.roots = tuple(p.resolve() for p in roots)
+
+    async def __call__(self, scope, receive, send):
+        from starlette._utils import get_route_path
+        from starlette.responses import PlainTextResponse
+
+        if scope["type"] == "http":
+            path = get_route_path(scope)
+            prefix = next((p for p in ("/gradio_api/file=", "/gradio_api/file/", "/file=", "/file/")
+                           if path.startswith(p)), None)
+            if prefix:
+                candidate = pathlib.Path(path[len(prefix):])
+                try:
+                    allowed = (candidate.is_absolute() and ".." not in candidate.parts
+                               and any(candidate.is_relative_to(root) and candidate.resolve().is_relative_to(root)
+                                       for root in self.roots))
+                except (OSError, RuntimeError, ValueError):
+                    allowed = False
+                if not allowed:
+                    await PlainTextResponse("File not available", status_code=403)(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+def launch(server_name: str | None = None, server_port: int = 7860) -> None:
+    import uvicorn
+
+    from app import create_app, resolve_server_name
+
+    uvicorn.run(
+        create_app(server_name=server_name, server_port=server_port),
+        host=resolve_server_name(server_name),
+        port=server_port,
+    )

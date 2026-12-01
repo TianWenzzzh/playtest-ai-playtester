@@ -9,12 +9,20 @@
 > 当前开发状态只看工作区 `09-作战控制台.md`；当前认证是否有效，须比较本树源码摘要与
 > 重新运行 `tools/certify.py` 生成的 `evidence/latest.json`。本 README 不是实时状态表。
 
+PlayTest 是一个**有证据约束的 HTML5 QA / Fix Agent**：试玩缺陷 → 确定性复现包 → 补丁 →
+同包复验与回归。它不重新实现游戏引擎，也不把未核验的模型引用包装成事实。
+
+公开上传试玩要求 **Linux + seccomp 网络隔离**；非 Linux 只允许绑定回环地址。Windows 的
+Job Object 用于本机进程约束，不能替代 Linux 公开部署边界。最新候选的 Linux 容器 profile
+臂已通过（m10 + release_ui），默认 seccomp 臂保留 `No usable sandbox` 的真实 rc=1 根因；
+是否已公开上线，以 `evidence/latest.json` 的现读摘要与公开创空间当前字节为准，不以本文代替。
+
 ---
 
 ## 30 秒上手
 
 ```bash
-pip install playwright && playwright install chromium
+pip install -r requirements.txt && python -m playwright install chromium
 git clone <this-repo> && cd playtest
 
 # 扫一个游戏，产出复现包
@@ -30,6 +38,21 @@ python -m playtest.cli scan https://someone.ms.show/ --har someone.har
 ```
 
 跑通第一条命令的典型耗时：**< 15 秒**（本地文件、无模型调用）。
+
+---
+
+## 界面：在对话里看 AI 试玩
+
+启动 `python app.py` 后，在对话输入框发送「分析当前游戏」即可开始；也可以先在左侧选场景、
+上传 HTML/ZIP 或粘贴公网 URL。主区按真实后端事件逐条展示浏览器启动、每一步动作、状态变化、
+可达性探测和报告生成；最终体检报告留在对话末尾。
+
+右侧是**本局结果**（游戏画面、结论、复现/修复动作），底部是默认收起的开发者工具区。每次
+分析会写入**运行记录**：计划、工具调用、状态、证据、复现包和补丁；可回看、导出 Markdown/
+JSON。补丁必须先**批准**才应用，拒绝/回退都会留下审计记录。一次只运行一条分析，重复触发会
+提示等待，不会覆盖正在生成的历史。架构与证据边界见 [`docs/architecture.md`](docs/architecture.md)。公开部署、模型变量与
+匿名 smoke 见 [`deploy/modelscope.md`](deploy/modelscope.md)；`/healthz` 只返回源码摘要、
+模型配置状态与运行数，不输出凭据。
 
 ---
 
@@ -59,6 +82,26 @@ PlayTest 把缺陷固化成一个**可确定性重放的复现包**：
   逐枚读 `evidence/corpus.json`，逐字节校验跑 `PYTHONUTF8=1 python tools/corpus.py`。
 
 "复现"两个字的含义是**可以被别人原样重跑并同样红/绿**，不是"我们保证任意环境下逐帧一致"。
+
+---
+
+## 报告建议：先核验引用，再展示
+
+AI 优化建议仍然是主观参考，但每条进入正文的建议必须带以下一种**结构化证据**：
+
+```jsonc
+// 源码：path、1-based 闭区间行号、逐字完整行摘录
+{ "type": "source", "path": "js/game_manager.js", "line_start": 9,
+  "line_end": 9, "excerpt": "  this.inputManager.on(\"move\", this.move.bind(this));" }
+
+// 行为：1-based 实际录制步骤、连续轨迹、前后哈希关系
+{ "type": "behavior", "start_step": 1, "end_step": 1, "relation": "unchanged" }
+```
+
+校验器只证明**引用的事实存在**：源码确实在模型上下文中、摘录逐字匹配；动作范围连续且
+`changed / unchanged` 与哈希一致。它不证明建议一定正确。未通过核验的建议整条丢弃，不进入
+正文；报告只披露被拒数量与稳定原因码。纯逻辑回归跑 `PYTHONUTF8=1 python tests/m11_evidence.py`，
+接线回归跑 `PYTHONUTF8=1 python tests/m10_analyze.py`。
 
 ---
 
@@ -198,9 +241,28 @@ python -m playtest.cli scan "games/blocky-jump?maxgap=3" --seeds 20261105,202611
 夹具还有天花板：`clue` 已经 3/3，所以它至多能证 LLM **打平**、永远证不出**优于**。
 **不改产品提示词去凑赢。** 本地现跑 `python -m benchmark.run`，读数落 `out/benchmark.json`
 （已 gitignore，由 `benchmark/run.py` 生成）；本机 `llm_available=false` 时 llm 两列等价 curiosity，
-真端点那次读数不在这份文件里。已验证的 AI 增量在**模型生成补丁腿**
-（发现→补丁→同包复验→回归，界面上如实标 `模型生成`），不在试玩爬塔臂。
+真端点那次读数不在这份文件里。试玩爬塔臂没有可声称的 AI 增量；修复价值只由补丁红转绿与回归证据支撑。
 
+---
+
+## 修复评测：固定三样本，每样本只尝试一次
+
+```bash
+PYTHONUTF8=1 python -m benchmark.fixes
+PYTHONUTF8=1 python tests/m12_fix_benchmark.py
+```
+
+固定样本为 `blocky-unwinnable`、`maze-softlock`、`clicker-deadend`；每样本一个新模型客户端、
+一次 `fix()`、原 seed 加五个回归 seed。报告只把 `success / total` 叫
+`single_attempt_success_rate`，不把多轮通过混进这个指标；样本失败仍留在分母，按
+`defect_remains / regression_defect / regression_error / no_patch / invalid_patch /
+model_error / unexpected_error` 分类。成本记录 calls、failures、prompt/completion tokens 与
+total_ms 的增量，不把总耗时冒充 TTFT，也不编造金额。
+
+模型配置不可用或任一基线不成立时，整批写 `status=not_run`、退出码 2，且**没有成功率字段**。
+补丁被拒时，`invalid_patch` 行用 `error_code` 说明校验原因，例如 `anchor_not_unique`。
+运行 `python -m benchmark.fixes` 生成 `out/fix-benchmark.json`（已 gitignore，不随仓库分发）。
+报告的错误字段仅记录状态、异常类别与原因码，省略原始错误体和拒绝消息中的源码片段。
 
 ---
 
@@ -313,6 +375,9 @@ tests/            m0_smoke（确定性内核）/ m1_fallback（零接入）/ m2_
                   m6_benchmark_note（基准表零命中的归因只认降级读数，不认列名）
                   m7_outward_wording（门面不许无界量词；成本类行数必须等于 adapter_linecount 的现测值）
                   m8_llm_client（模型客户端 HTTP 行为：默认不发魔搭不支持的 response_format；失败时错误体真因进 last_error）
+                  m19_runtime（持久任务图 / 检查点 / 幂等 / 单写者）
+                  m20_memory（精确证据记忆 / 完整 trace / 分页）
+                  m21_evolver（离线有界 Harness Evolver / 四门 / 人工晋升）
                   real_targets（真实第三方作品）—— 各项断言数以运行输出为准，文档里不抄数
 tools/            certify.py（一键认证）/ corpus.py（外部语料校验）/ replay_repeat.py（同快照连重放 N 遍）
                   adapter_linecount.py（现测注册块行数分布；m7 判据 5 与门面文档共用这一把尺）

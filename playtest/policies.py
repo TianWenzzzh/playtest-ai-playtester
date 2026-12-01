@@ -235,8 +235,10 @@ class LLMPolicy:
     name = "llm"
 
     def __init__(self, seed: int = 0, client: LLMClient | None = None,
-                 memory: bool = False, max_decisions: int = 400, **_: Any) -> None:
+                 memory: bool = False, max_decisions: int = 400,
+                 usage: dict[str, int] | None = None, **_: Any) -> None:
         self.client = client or LLMClient()
+        self.usage = usage
         self.memory = memory
         self._fallback = CuriosityPolicy(seed)
         self.decisions: list[dict[str, Any]] = []
@@ -275,7 +277,7 @@ class LLMPolicy:
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ]
-            raw = self.client.complete(messages)
+            raw = self.client.complete(messages, usage=self.usage)
             obj = parse_json_object(raw)
             picked = obj.get("action") if obj else None
             if picked in actions:

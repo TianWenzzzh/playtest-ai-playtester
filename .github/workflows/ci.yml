@@ -1,0 +1,42 @@
+name: ci
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [master, "fix/**"]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 18 * * *"
+
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: pip install build
+      - run: python -m playwright install --with-deps chromium
+      - run: python -B tools/check_docs.py
+      - run: python -B tools/check_package.py
+      - run: python -m build --wheel --outdir dist
+      - run: python -B tools/check_package.py --wheel dist/*.whl
+      - run: python -B tools/certify.py fast
+      - run: python -B tests/release_quickstart.py
+
+  full:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python -B tools/certify.py full

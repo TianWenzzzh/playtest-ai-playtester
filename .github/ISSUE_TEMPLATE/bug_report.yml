@@ -1,0 +1,49 @@
+name: 可复现问题
+description: 报告 PlayTest 的缺陷，并附上可核对的复现信息。
+title: "[Bug] "
+labels: ["bug", "needs-repro"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请不要粘贴 token、API key、cookie、私钥或 `.playtest.env` 内容。
+        上传内容请使用脱敏后的最小复现包。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题摘要
+      description: 用一句话说明实际结果与期望结果的差异。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 从干净环境开始，列出命令、游戏/复现包和触发动作。
+      placeholder: |
+        1. 安装 requirements.txt
+        2. 运行 ...
+        3. 观察 ...
+    validations:
+      required: true
+  - type: input
+    id: digest
+    attributes:
+      label: 候选 source_digest
+      description: 填写 64 位十六进制摘要；不要填写凭据。
+    validations:
+      required: false
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据与日志
+      description: 贴出真实退出码、关键日志、复现包 pack_id 与输入快照哈希。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: OS、Python、浏览器、部署方式，以及是否启用模型。
+    validations:
+      required: true

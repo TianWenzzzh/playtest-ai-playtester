@@ -15,7 +15,7 @@ softlock 与 unwinnable 的判定靠协议里的 snapshot/restore：
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 from .env import BrowserEnv, Snapshot
 
@@ -24,7 +24,8 @@ def _terminal(s: Snapshot) -> bool:
     return s.over
 
 
-def reachability(env: BrowserEnv, horizon: int = 12, fanout_cap: int = 8, budget: int = 300) -> dict[str, Any]:
+def reachability(env: BrowserEnv, horizon: int = 12, fanout_cap: int = 8, budget: int = 300,
+                 cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
     """从当前状态出发，horizon 步内可达的终局集合。
 
     返回 {"terminals": [...], "states_seen": n, "truncated": bool}
@@ -47,6 +48,10 @@ def reachability(env: BrowserEnv, horizon: int = 12, fanout_cap: int = 8, budget
     truncated = False
 
     while stack:
+        if cancelled is not None and cancelled():
+            env.restore_state(origin)
+            return {"terminals": terminals, "states_seen": states_seen, "truncated": True,
+                    "reason": "cancelled"}
         if states_seen >= budget:
             truncated = True
             stack.clear()
@@ -60,6 +65,10 @@ def reachability(env: BrowserEnv, horizon: int = 12, fanout_cap: int = 8, budget
             continue
         actions = env.actions()[:fanout_cap]
         for a in actions:
+            if cancelled is not None and cancelled():
+                env.restore_state(origin)
+                return {"terminals": terminals, "states_seen": states_seen, "truncated": True,
+                        "reason": "cancelled"}
             # 🔴 每个动作之前都要回到本节点状态再试。
             # 只在出栈时回滚的话，第二个动作是在第一个动作之后的位置上做的 ——
             # 探到的是一条路径而不是可达集，"没有终局可达"这个结论就不健全，
@@ -133,23 +142,23 @@ def check_step(env: BrowserEnv, snap: Snapshot, prev_errors: int) -> dict[str, A
     return None
 
 
-def probe_deadend(env: BrowserEnv, snap: Snapshot, horizon: int = 12) -> dict[str, Any] | None:
-    """对可疑状态做一次完整的可达性探测。
-
-    调用时机要省着点：每个新状态都探一次会慢到不可用。
-    策略是在探索循环里，当"连续若干步没见到新状态"时才触发。
-    """
+def probe_deadend_outcome(env: BrowserEnv, snap: Snapshot, horizon: int = 12,
+                          cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+    """对可疑状态做一次完整的可达性探测，并保留「测不到」的原因。"""
+    if cancelled is not None and cancelled():
+        return {"status": "inconclusive", "reason": "cancelled", "defect": None}
     if _terminal(snap):
-        return None
-    r = reachability(env, horizon=horizon)
+        if snap.win:
+            return {"status": "clear", "reason": "terminal_win", "defect": None}
+        return {"status": "inconclusive", "reason": "terminal", "defect": None}
+    r = reachability(env, horizon=horizon, cancelled=cancelled)
     if r["truncated"]:
-        return None
+        return {"status": "inconclusive", "reason": "truncated", "defect": None}
     if key_is_too_coarse(r):
-        # 宁可不报，也不报一个错的类型
-        return None
+        return {"status": "inconclusive", "reason": "coarse_key", "defect": None}
     wins = [t for t in r["terminals"] if t["win"]]
     if not r["terminals"]:
-        return {
+        defect = {
             "kind": "softlock",
             "first_seen_step": snap.frame,
             "signature": f"softlock@{snap.hash.split(':')[1][:12]}|horizon={horizon}|states={r['states_seen']}",
@@ -160,8 +169,9 @@ def probe_deadend(env: BrowserEnv, snap: Snapshot, horizon: int = 12) -> dict[st
                 "note": "该深度内不存在任何终局：玩家无法达成任何结局",
             },
         }
+        return {"status": "defect", "reason": "softlock", "defect": defect}
     if not wins:
-        return {
+        defect = {
             "kind": "unwinnable",
             "first_seen_step": snap.frame,
             "signature": f"unwinnable@{snap.hash.split(':')[1][:12]}|terminals={len(r['terminals'])}|horizon={horizon}",
@@ -172,7 +182,15 @@ def probe_deadend(env: BrowserEnv, snap: Snapshot, horizon: int = 12) -> dict[st
                 "note": "可达终局全部为失败结局：该局面已不可能通关",
             },
         }
-    return None
+        return {"status": "defect", "reason": "unwinnable", "defect": defect}
+    return {"status": "clear", "reason": "win_reachable", "defect": None}
+
+
+def probe_deadend(env: BrowserEnv, snap: Snapshot, horizon: int = 12,
+                  cancelled: Callable[[], bool] | None = None) -> dict[str, Any] | None:
+    """兼容探索循环的 defect-or-None 视图；不可判定时保持沉默。"""
+    outcome = probe_deadend_outcome(env, snap, horizon=horizon, cancelled=cancelled)
+    return outcome["defect"] if outcome["status"] == "defect" else None
 
 
 CLICK_TYPES = frozenset({

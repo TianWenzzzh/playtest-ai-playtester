@@ -38,6 +38,20 @@ FAST_FILES = (
     "tests/m8_llm_client.py",
     "tests/m9_hashing.py",
     "tests/m10_analyze.py",
+    "tests/m11_evidence.py",
+    "tests/m12_fix_benchmark.py",
+    "tests/m13_progress.py",
+    "tests/m13_ui_stream.py",
+    "tests/m14_runs.py",
+    "tests/m19_runtime.py",
+    "tests/m20_memory.py",
+    "tests/m21_evolver.py",
+)
+FAST_ONLY_FILES = (
+    "tests/m15_health.py",
+    "tests/m16_package.py",
+    "tests/m17_docs.py",
+    "tests/m18_soak.py",
 )
 FULL_EXTRA_FILES = (
     "tests/m3_offline.py",
@@ -129,7 +143,12 @@ def _test_steps(root: Path, python: str, prefix: str = "") -> list[Step]:
 def steps_for(root: Path, tier: str, python: str | None = None) -> list[Step]:
     python = python or sys.executable
     if tier == "fast":
-        return _test_steps(root, python)[:len(FAST_FILES) + 1]
+        steps = [
+            Step(rel, (python, str(root / rel)))
+            for rel in (*FAST_FILES, *FAST_ONLY_FILES)
+        ]
+        steps.append(Step("tools/corpus.py", (python, str(root / "tools" / "corpus.py"))))
+        return steps
     if tier == "full":
         return _test_steps(root, python)
     if tier == "release":
@@ -152,8 +171,8 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _write_report(root: Path, report: dict) -> Path:
-    evidence = root / "evidence"
+def _write_report(evidence_root: Path, report: dict) -> Path:
+    evidence = evidence_root
     evidence.mkdir(parents=True, exist_ok=True)
     latest = evidence / "latest.json"
     tmp = evidence / "latest.json.tmp"
@@ -170,7 +189,9 @@ def certify(
     tier: str = "fast",
     runner: Callable[[Step, Path, Path], int] = run_command,
     python: str | None = None,
+    evidence_root: Path | None = None,
 ) -> tuple[int, dict]:
+    evidence_root = (evidence_root or root / "evidence").resolve()
     started = datetime.now(timezone.utc)
     started_digest = source_digest(root)
     error: str | None = None
@@ -186,7 +207,7 @@ def certify(
 
     run_dir: Path | None = None
     if steps:
-        run_dir = root / "evidence" / "runs" / f"{started.strftime('%Y%m%d-%H%M%S')}-{tier}"
+        run_dir = evidence_root / "runs" / f"{started.strftime('%Y%m%d-%H%M%S')}-{tier}"
         run_dir.mkdir(parents=True, exist_ok=True)
         for i, step in enumerate(steps, 1):
             log_path = run_dir / f"{i:02d}-{step.name.replace('/', '_')}.log"
@@ -198,7 +219,11 @@ def certify(
                 "started_at": step_started.isoformat(),
                 "duration_ms": int((datetime.now(timezone.utc) - step_started).total_seconds() * 1000),
                 "rc": step_rc,
-                "log": log_path.relative_to(root).as_posix(),
+                "log": (
+                    log_path.relative_to(root).as_posix()
+                    if log_path.is_relative_to(root)
+                    else str(log_path)
+                ),
                 "log_sha256": _sha256(log_path),
             })
             if step_rc != 0:
@@ -214,6 +239,7 @@ def certify(
     report = {
         "schema": SCHEMA,
         "tier": tier,
+        "evidence_root": str(evidence_root),
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
         "source": {
@@ -225,6 +251,7 @@ def certify(
             "python": sys.version,
             "platform": platform.platform(),
             "root": str(root),
+            "evidence_root": str(evidence_root),
             "executable": python or sys.executable,
         },
         "steps": step_rows,
@@ -233,15 +260,16 @@ def certify(
     if error:
         report["error"] = error
 
-    _write_report(root, report)
+    _write_report(evidence_root, report)
     return rc, report
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="运行 PlayTest 认证套件并生成 latest.json")
     ap.add_argument("tier", choices=("fast", "full", "release"), nargs="?", default="fast")
+    ap.add_argument("--evidence", type=Path, help="write logs and latest.json outside the source tree")
     args = ap.parse_args(argv)
-    rc, report = certify(ROOT, args.tier)
+    rc, report = certify(ROOT, args.tier, evidence_root=args.evidence.resolve() if args.evidence else None)
     print(f"certification {args.tier}: {'PASS' if report['ok'] else 'FAIL'} rc={rc}")
     if report.get("error"):
         print(report["error"], file=sys.stderr)

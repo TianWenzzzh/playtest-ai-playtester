@@ -15,6 +15,9 @@ from .env import BrowserEnv, Snapshot
 from .hashing import digest
 
 SCHEMA = "gspp/repro/1"
+MAX_PACK_ACTIONS = 1000
+MAX_PACK_FRAME = 100_000
+MAX_REPLAY_SECONDS = 120
 
 
 class TraceRecorder:
@@ -77,6 +80,7 @@ def replay(env: BrowserEnv, pack: dict[str, Any]) -> dict[str, Any]:
     这里刻意不复用录制时的那个 env 实例 —— 调用方必须新建一个 env，
     否则"关掉重开也能复现"这句话没有被真正测过。
     """
+    deadline = time.monotonic() + MAX_REPLAY_SECONDS
     seed = pack["initial_state"]["seed"]
     # 先干净起，再决定要不要把复现包里的持久状态装回去
     env.reset(seed, fresh_storage=True)
@@ -101,9 +105,16 @@ def replay(env: BrowserEnv, pack: dict[str, Any]) -> dict[str, Any]:
     expected = pack["actions"]
     matched = 0
     mismatch = None
+    timed_out = time.monotonic() >= deadline
 
     for i, rec in enumerate(expected):
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
         snap = env.step(rec["action"])
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
         # 🔴 复现包记的是"这一步读到第几帧"，回放就要补到那一帧再比。
         # 不能假设两边推进量一样：录制时检测器自己也会推进帧
         # （ui_dead_end 要空推 40 帧确认"真的没反应"），
@@ -115,6 +126,9 @@ def replay(env: BrowserEnv, pack: dict[str, Any]) -> dict[str, Any]:
             if drift > 0:
                 env._advance(drift)
                 snap = env.read()
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
         if snap.hash == rec["hash_after"]:
             matched += 1
         else:
@@ -127,20 +141,23 @@ def replay(env: BrowserEnv, pack: dict[str, Any]) -> dict[str, Any]:
             break
 
     total = len(expected)
-    replayed = bool(initial_ok and mismatch is None and matched == total)
+    replayed = bool(not timed_out and initial_ok and mismatch is None and matched == total)
     return {
         "replayed": replayed,
         "initial_hash_matched": initial_ok,
         "steps_matched": matched,
         "steps_total": total,
-        "hashes_match": mismatch is None,
+        "hashes_match": mismatch is None and not timed_out,
         "mismatch": mismatch,
+        "timed_out": timed_out,
+        "timeout_seconds": MAX_REPLAY_SECONDS,
         "storage_injected": injected,
-        "determinism_class": _classify(env, replayed, initial_ok, persistent),
+        "determinism_class": _classify(env, replayed, initial_ok, persistent, timed_out),
     }
 
 
-def _classify(env: BrowserEnv, replayed: bool, initial_ok: bool, persistent: Any) -> dict[str, Any]:
+def _classify(env: BrowserEnv, replayed: bool, initial_ok: bool, persistent: Any,
+              timed_out: bool = False) -> dict[str, Any]:
     """给这份证据定级。
 
     🔴 复现失败有几种完全不同的成因，混成一个 false 会误导使用者：
@@ -156,6 +173,10 @@ def _classify(env: BrowserEnv, replayed: bool, initial_ok: bool, persistent: Any
     if replayed:
         return {"level": "bit_reproducible",
                 "claim": "同一 (初始状态, 种子, 动作序列) 在新实例里逐帧哈希全等"}
+    if timed_out:
+        return {"level": "unverified",
+                "claim": f"回放超过 {MAX_REPLAY_SECONDS} 秒预算；预算从初始化开始，"
+                         "在动作边界协作式检查，初始化或单步调用可能超过该预算"}
     if not initial_ok:
         return {"level": "unverified",
                 "claim": "连初始状态都对不上 —— 这份包不能作为证据使用，先查探针注入与 frame 解析"}
@@ -212,6 +233,8 @@ def validate_pack(pack: Any) -> None:
     actions = pack.get("actions")
     if not isinstance(actions, list) or not actions:
         raise PackValidationError("缺 actions（非空动作序列）")
+    if len(actions) > MAX_PACK_ACTIONS:
+        raise PackValidationError(f"actions 超过 {MAX_PACK_ACTIONS} 条上限")
     for i, a in enumerate(actions):
         if not isinstance(a, dict):
             raise PackValidationError(f"actions[{i}] 必须是对象")
@@ -219,6 +242,26 @@ def validate_pack(pack: Any) -> None:
             raise PackValidationError(f"actions[{i}].action 必须是字符串")
         if not isinstance(a.get("hash_after"), str):
             raise PackValidationError(f"actions[{i}].hash_after 必须是字符串")
+        frame = a.get("frame")
+        if frame is not None and (not isinstance(frame, int) or isinstance(frame, bool)
+                                  or not 0 <= frame <= MAX_PACK_FRAME):
+            raise PackValidationError(f"actions[{i}].frame 须在 0..{MAX_PACK_FRAME}")
+    initial_frame = initial.get("frame")
+    if initial_frame is not None and (not isinstance(initial_frame, int) or isinstance(initial_frame, bool)
+                                      or not 0 <= initial_frame <= MAX_PACK_FRAME):
+        raise PackValidationError(f"initial_state.frame 须在 0..{MAX_PACK_FRAME}")
+    persistent = initial.get("persistent")
+    if persistent is not None:
+        if not isinstance(persistent, dict):
+            raise PackValidationError("initial_state.persistent 必须是对象（或省略）")
+        for key in ("localStorage", "sessionStorage"):
+            if key not in persistent:
+                continue
+            storage = persistent[key]
+            if not isinstance(storage, dict):
+                raise PackValidationError(f"initial_state.persistent.{key} 必须是对象")
+            if any(not isinstance(value, str) for value in storage.values()):
+                raise PackValidationError(f"initial_state.persistent.{key} 的值必须是字符串")
     defect = pack.get("defect")
     if not isinstance(defect, dict):
         raise PackValidationError("缺 defect 对象（或类型错）")
@@ -226,6 +269,8 @@ def validate_pack(pack: Any) -> None:
         raise PackValidationError("缺 defect.signature（非空字符串）")
     if not isinstance(defect.get("kind"), str) or not defect["kind"]:
         raise PackValidationError("缺 defect.kind（非空字符串）")
+    if "detail" in defect and not isinstance(defect["detail"], dict):
+        raise PackValidationError("defect.detail 必须是对象（或省略）")
 
 
 def load_pack(path: pathlib.Path) -> dict[str, Any]:
