@@ -1904,10 +1904,24 @@ html,body{background:var(--pt-bg);}
     if (['light', 'dark', 'system'].includes(saved)) choice = saved;
   } catch (e) {}
   const apply = () => {
-    document.documentElement.dataset.ptTheme =
-      choice === 'system' ? (scheme.matches ? 'dark' : 'light') : choice;
+    const t = choice === 'system' ? (scheme.matches ? 'dark' : 'light') : choice;
+    document.documentElement.dataset.ptTheme = t;
+    // 平台 iframe 会以 __theme=dark 给 Gradio 容器加 .dark 与容器级深色变量，赢过 :root 覆盖⇒混色。
+    // 这里把容器同步到所选主题：toggle .dark 并把关键令牌直接写到容器（覆盖 Gradio 容器级变量）。
+    const dark = t === 'dark';
+    const tok = dark
+      ? {'--body-background-fill':'#0f1115','--body-text-color':'#e6e8eb','--block-background-fill':'#15181d','--block-border-color':'#23272e','--button-secondary-background-fill':'#191d23','--button-secondary-text-color':'#e6e8eb','--button-primary-background-fill':'#6366f1','--button-primary-text-color':'#ffffff','--input-background-fill':'#191d23','--input-border-color':'#23272e','--background-fill-primary':'#0f1115','--background-fill-secondary':'#15181d','--border-color-primary':'#23272e','--color-accent-soft':'#191d23'}
+      : {'--body-background-fill':'#f7f7f8','--body-text-color':'#18181b','--block-background-fill':'#ffffff','--block-border-color':'#e5e7eb','--button-secondary-background-fill':'#f9fafb','--button-secondary-text-color':'#18181b','--button-primary-background-fill':'#5b5bd6','--button-primary-text-color':'#ffffff','--input-background-fill':'#ffffff','--input-border-color':'#e5e7eb','--background-fill-primary':'#f7f7f8','--background-fill-secondary':'#ffffff','--border-color-primary':'#e5e7eb','--color-accent-soft':'#eef2ff'};
+    for (const el of [document.body, document.querySelector('.gradio-container')]) {
+      if (!el) continue;
+      el.classList.toggle('dark', dark);
+      el.style.colorScheme = t;
+      for (const k in tok) el.style.setProperty(k, tok[k], 'important');
+    }
   };
   apply();
+  setTimeout(apply, 300); setTimeout(apply, 1200); setTimeout(apply, 3000);
+  new MutationObserver(() => apply()).observe(document.body, {childList:true, subtree:true, attributes:true, attributeFilter:['class']});
   scheme.addEventListener('change', () => { if (choice === 'system') apply(); });
   // 顶栏 select 由 Gradio 客户端水合后才出现，DOMContentLoaded 时可能还不存在；
   // 用事件委托监听 change，避免把监听器绑到水合前的旧节点上（实测深色失效根因）。
