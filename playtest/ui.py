@@ -3871,7 +3871,7 @@ def build() -> gr.Blocks:
                         with gr.Row(elem_classes=["pt-composer-chips"]):
                             chip_attach = gr.Button("附件", elem_classes=["pt-chip"])
                             chip_game = gr.Button("@ 游戏包", elem_classes=["pt-chip"])
-                            chip_replay = gr.Button("复现", elem_classes=["pt-chip"])
+                            chip_replay = gr.Button("复现", elem_classes=["pt-chip"], interactive=False)
                             chip_fix = gr.Button("修复", elem_classes=["pt-chip"], interactive=False)
                             chip_evidence = gr.Button("证据", elem_classes=["pt-chip"])
                         gr.HTML("<span class='pt-modelabel'>Agent 模式</span>")
@@ -3907,6 +3907,7 @@ def build() -> gr.Blocks:
                         gr.HTML("<div class='pt-inspector-footer'><span>最后更新 "
                                 "<span id='pt-inspector-updated'>—</span></span>"
                                 "<a class='pt-textbtn' href='#pt-timeline'>完整日志</a></div>")
+                        gr.Markdown(_static_evidence(), elem_classes=["panel", "evidence"])
                     with gr.Tab("产物", id="artifacts") as tab_art:
                         artifacts = gr.HTML(_artifacts_html(None), elem_classes=["pt-artwrap"])
                         pack_out = gr.File(label="下载的复现包", interactive=False,
@@ -4158,7 +4159,9 @@ def build() -> gr.Blocks:
             [fix_json, fix_md, approval_md, approval_state, approve_btn, reject_btn, verdict],
             concurrency_id="fix-output", concurrency_limit=1,
         )
-        pack_state.change(lambda p: gr.update(interactive=bool(p)), [pack_state], [chip_fix])
+        pack_state.change(lambda p: (gr.update(interactive=bool(p)),
+                                     gr.update(interactive=bool(p))),
+                          [pack_state], [chip_fix, chip_replay])
         reject_btn.click(reject_fix, [approval_state, pack_state],
                          [approval_md, approval_state, approve_btn, reject_btn],
                          concurrency_id="fix-output", concurrency_limit=1) \

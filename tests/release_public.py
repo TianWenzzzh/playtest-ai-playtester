@@ -35,7 +35,9 @@ REQUIRED_CONFIG = (
     "PLAYTEST_PUBLIC_MODEL_DISABLED_URL",
     "PLAYTEST_PUBLIC_BROWSER_DISABLED_URL",
 )
-BUTTONS = ("开始分析", "复现", "修复")
+BUTTONS = ("发送", "复现", "修复")
+RAIL_IDS = {"运行": "rail-run", "产物": "rail-artifacts", "复现包": "rail-artifacts",
+            "差异": "rail-diff", "修复补丁": "rail-diff", "文档": "rail-docs"}
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
@@ -142,6 +144,10 @@ def pick(page: Any, label: str, value: str) -> None:
 
 
 def open_tab(page: Any, name: str) -> None:
+    rid = RAIL_IDS.get(name)
+    if rid and page.locator(f"#{rid}").count():
+        page.locator(f"#{rid}").click()
+        return
     page.get_by_role("tab", name=name, exact=True).click()
 
 
@@ -244,7 +250,7 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
         check("公开三按钮各恰好可见一次",
               all(scope.get_by_role("button", name=name, exact=True).count() == 1 for name in BUTTONS))
 
-        pick(scope, "夹具游戏", "blocky-jump")
+        pick(scope, "分析的游戏", "blocky-jump")
         pick(scope, "缺陷臂", "有缺陷臂 maxgap=6")
         pick(scope, "策略", "clue")
         seed = scope.locator('input[aria-label="随机种子"]').first
@@ -260,15 +266,17 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
               scan_text[scan_text.find("AI 体检报告"):][:260] if "AI 体检报告" in scan_text else scan_text[-260:])
 
         open_tab(scope, "复现包")
+        scope.locator('a[href*="/gradio_api/file="][href$=".json"]').first.wait_for(
+            state="visible", timeout=120_000)
         scope.get_by_role("button", name="复现", exact=True).click()
         replay_text = wait_body(scope, ("回放校验：", "运行出错"))
         page.screenshot(path=str(OUT / "public-normal-replay.png"), full_page=True)
         check("公开一键复现逐帧通过",
               "回放校验：通过" in replay_text and "bit_reproducible" in replay_text, replay_text[:260])
 
-        open_tab(scope, "修复补丁")
+        open_tab(scope, "产物")
         scope.get_by_role("button", name="修复", exact=True).click()
-        scope.get_by_role("button", name="批准补丁", exact=True).click()
+        scope.get_by_role("button", name="批准并应用", exact=True).click()
         fix_text = wait_body(scope, ("修复结果：", "运行出错"), timeout_s=420)
         page.screenshot(path=str(OUT / "public-normal-fix.png"), full_page=True)
         check("公开修复显示红转绿并标明补丁来源",
