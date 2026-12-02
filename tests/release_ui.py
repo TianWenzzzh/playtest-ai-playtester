@@ -1092,6 +1092,27 @@ def main() -> int:
                           and layout["rails"] == 2 and layout["chat"] and side_by_side,
                           json.dumps(layout))
                     shell = collect_window_geometry(landing)
+                    sidebar_stack = landing.evaluate(
+                        """() => {
+                            const sb = document.querySelector('.pt-sidebar');
+                            const nav = document.querySelector('.pt-nav');
+                            const adv = document.querySelector('.pt-advanced');
+                            if (!sb || !nav || !adv) return null;
+                            const s = sb.getBoundingClientRect(), n = nav.getBoundingClientRect(),
+                                  a = adv.getBoundingClientRect();
+                            return {navX: n.x, advX: a.x, sbX: s.x, navBottom: n.bottom,
+                                    advTop: a.top, sbWidth: s.width,
+                                    navRight: n.right, advRight: a.right, sbRight: s.right};
+                        }"""
+                    )
+                    check("左栏单列堆叠不并排挤压",
+                          sidebar_stack is not None
+                          and abs(sidebar_stack["navX"] - sidebar_stack["sbX"]) < 24
+                          and abs(sidebar_stack["advX"] - sidebar_stack["sbX"]) < 24
+                          and sidebar_stack["advTop"] >= sidebar_stack["navBottom"] - 2
+                          and sidebar_stack["navRight"] <= sidebar_stack["sbRight"] + 1
+                          and sidebar_stack["advRight"] <= sidebar_stack["sbRight"] + 1,
+                          json.dumps(sidebar_stack, ensure_ascii=False))
                     check("桌面固定窗口：页面锁滚、composer 常驻、三栏内部滚动",
                           not fixed_window_issues(shell), json.dumps(shell, ensure_ascii=False))
                     planted_shell = dict(shell, scrollY=120)
@@ -1217,24 +1238,28 @@ def main() -> int:
                         """() => {
                             const table = document.querySelector('#pt-evidence table');
                             const prose = table && table.closest('div.prose');
-                            if (!table || !prose) return null;
+                            const panel = table && table.closest('[role="tabpanel"]');
+                            if (!table || !prose || !panel) return null;
+                            const pr = panel.getBoundingClientRect();
+                            const cells = [...table.querySelectorAll('thead th')]
+                                .map(cell => cell.getBoundingClientRect());
                             return {
-                                widths: [...table.querySelectorAll('thead th')]
-                                    .map(cell => cell.getBoundingClientRect().width),
+                                widths: cells.map(r => r.width),
+                                lastRight: cells.length ? cells[cells.length - 1].right : 0,
+                                panelRight: pr.right,
                                 tableScrollWidth: table.scrollWidth,
                                 proseClientWidth: prose.clientWidth,
-                                proseScrollWidth: prose.scrollWidth,
                             };
                         }"""
                     )
                     evidence_table_readable = (
                         evidence_table is not None
                         and len(evidence_table["widths"]) == 5
-                        and all(width >= 70 for width in evidence_table["widths"])
-                        and evidence_table["tableScrollWidth"] >= 640
-                        and evidence_table["proseScrollWidth"] > evidence_table["proseClientWidth"]
+                        and all(width >= 40 for width in evidence_table["widths"])
+                        and evidence_table["lastRight"] <= evidence_table["panelRight"] + 1
+                        and evidence_table["tableScrollWidth"] <= evidence_table["proseClientWidth"] + 1
                     )
-                    check("证据表列宽可读且宽表在容器内横滚", evidence_table_readable,
+                    check("证据表五列完整可见且不横向裁切", evidence_table_readable,
                           json.dumps(evidence_table, ensure_ascii=False))
                     missing = [n for n in static_evidence_needles() if n not in docs_text]
                     check("封存台账经证据入口查阅且标明非实时", not missing, "缺：" + repr(missing))
