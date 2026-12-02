@@ -124,7 +124,7 @@ def attach_error_recorder(page: Any, errors: list[dict[str, str]]) -> None:
 
 
 def open_page(browser: Any, url: str, errors: list[dict[str, str]]) -> Any:
-    page = browser.new_page(viewport={"width": 1440, "height": 1100})
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
     attach_error_recorder(page, errors)
     page.goto(url, wait_until="domcontentloaded", timeout=90_000)
     page.get_by_role("button", name="发送", exact=True).wait_for(
@@ -300,9 +300,233 @@ def pick(page: Any, label: str, value: str) -> None:
     option.click()
 
 
+RAIL_IDS = {"运行": "rail-run", "产物": "rail-artifacts",
+            "差异": "rail-diff", "文档": "rail-docs"}
+
+
 def open_tab(page: Any, name: str) -> None:
-    # 页签 label 带真实计数徽标（如「产物 3」），故用子串匹配而非全等。
-    page.get_by_role("tab", name=name, exact=False).click()
+    # 检查器页签头已隐藏，功能入口是右缘工具条按钮（Trae 式）。
+    page.locator(f"#{RAIL_IDS[name]}").click()
+
+
+def selected_inspector_tab(page: Any) -> str:
+    return page.locator('[role="tab"][aria-selected="true"]').first.inner_text().split()[0]
+
+
+def collect_window_geometry(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const box = selector => {
+                const el = document.querySelector(selector);
+                if (!el) return null;
+                const rect = el.getBoundingClientRect();
+                return {
+                    x: rect.x, right: rect.right, width: rect.width,
+                    top: rect.top, bottom: rect.bottom, height: rect.height,
+                    clientHeight: el.clientHeight, scrollHeight: el.scrollHeight,
+                    clientWidth: el.clientWidth, scrollWidth: el.scrollWidth,
+                    scrollTop: el.scrollTop, scrollLeft: el.scrollLeft,
+                    overflowY: getComputedStyle(el).overflowY,
+                };
+            };
+            const panels = [...document.querySelectorAll('.pt-inspector-tabs [role="tabpanel"]')];
+            const active = panels.find(el => !el.hidden && el.getClientRects().length);
+            const panelBox = el => {
+                const rect = el.getBoundingClientRect();
+                return {
+                    x: rect.x, right: rect.right, width: rect.width,
+                    top: rect.top, bottom: rect.bottom, height: rect.height,
+                    clientHeight: el.clientHeight, scrollHeight: el.scrollHeight,
+                    clientWidth: el.clientWidth, scrollWidth: el.scrollWidth,
+                    scrollTop: el.scrollTop, scrollLeft: el.scrollLeft,
+                    overflowY: getComputedStyle(el).overflowY,
+                };
+            };
+            return {
+                viewportWidth: window.innerWidth,
+                viewportHeight: window.innerHeight,
+                scrollY: window.scrollY,
+                page: {
+                    clientHeight: document.documentElement.clientHeight,
+                    scrollHeight: document.documentElement.scrollHeight,
+                    bodyScrollHeight: document.body.scrollHeight,
+                    clientWidth: document.documentElement.clientWidth,
+                    scrollWidth: document.documentElement.scrollWidth,
+                    bodyScrollWidth: document.body.scrollWidth,
+                    scrollLeft: document.documentElement.scrollLeft,
+                },
+                wrap: box('.gradio-container > .main.fillable > .wrap'),
+                shell: box('.agent-console'),
+                left: box('.pt-sidebar'),
+                chatCore: box('.chat-core'),
+                chat: box('.chat-core [role="log"]'),
+                composer: box('.pt-composer'),
+                composerLabel: box('.pt-modelabel'),
+                composerSend: box('.chat-send'),
+                inspector: active ? panelBox(active) : null,
+                footer: box('.pt-footer'),
+            };
+        }"""
+    )
+
+
+def page_lock_issues(geometry: dict[str, Any]) -> list[str]:
+    page = geometry["page"]
+    issues = []
+    if (page["scrollHeight"] > page["clientHeight"] + 1
+            or page["bodyScrollHeight"] > page["clientHeight"] + 1
+            or geometry["scrollY"] != 0):
+        issues.append("page-scroll")
+    if (page["scrollWidth"] > page["clientWidth"] + 1
+            or page["bodyScrollWidth"] > page["clientWidth"] + 1
+            or page["scrollLeft"] != 0):
+        issues.append("page-horizontal-overflow")
+    return issues
+
+
+def fixed_window_issues(geometry: dict[str, Any]) -> list[str]:
+    issues = page_lock_issues(geometry)
+    shell = geometry["shell"]
+    if (not shell or shell["x"] > 13
+            or shell["right"] < geometry["viewportWidth"] - 13):
+        issues.append("shell-not-full-width")
+    if geometry["chatCore"]["scrollTop"] != 0:
+        issues.append("chat-core-scrolled")
+    if (geometry["chatCore"]["scrollLeft"] != 0
+            or geometry["chatCore"]["scrollWidth"] > geometry["chatCore"]["clientWidth"] + 1):
+        issues.append("chat-core-horizontal-overflow")
+    composer = geometry["composer"]
+    if not composer or composer["top"] < 0 or composer["bottom"] > geometry["viewportHeight"] + 1:
+        issues.append("composer-outside-viewport")
+    if composer and composer["bottom"] < geometry["chatCore"]["bottom"] - 1:
+        issues.append("composer-not-bottom")
+    label = geometry.get("composerLabel")
+    send = geometry.get("composerSend")
+    if label and send and label["right"] > send["x"] + 1:
+        issues.append("composer-label-overlaps-send")
+    for name in ("left", "chat", "inspector"):
+        box = geometry[name]
+        if not box or box["overflowY"] not in ("auto", "scroll"):
+            issues.append(f"{name}-not-internally-scrollable")
+    return issues
+
+
+def check_page_lock(page: Any, label: str) -> None:
+    before = collect_window_geometry(page)
+    page.mouse.move(max(1, page.viewport_size["width"] - 3), page.viewport_size["height"] // 2)
+    page.mouse.wheel(0, 1600)
+    page.wait_for_timeout(120)
+    after = collect_window_geometry(page)
+    issues = page_lock_issues(after)
+    check(f"{label} 页面级锁滚", not issues,
+          json.dumps({"before": before, "after": after}, ensure_ascii=False))
+
+
+def check_internal_scrolling(page: Any) -> None:
+    left = page.locator(".pt-sidebar")
+    inspector = page.locator('.pt-inspector-tabs [role="tabpanel"]:visible').first
+    chat = page.locator(CHAT_LOG)
+
+    def wheel(locator: Any, delta: int = 900) -> int:
+        box = locator.bounding_box()
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + min(120, box["height"] / 2))
+        page.mouse.wheel(0, delta)
+        page.wait_for_timeout(120)
+        return locator.evaluate("element => element.scrollTop")
+
+    left_top = wheel(left)
+    inspector_top = wheel(inspector)
+    page.evaluate(
+        """() => {
+            const log = document.querySelector('[role="log"][aria-label="chatbot conversation"]');
+            const probe = document.createElement('div');
+            probe.id = 'pt-scroll-probe';
+            probe.style.height = '1800px';
+            probe.style.flex = '0 0 auto';
+            log.appendChild(probe);
+        }"""
+    )
+    try:
+        chat_top = wheel(chat)
+        long_content_geometry = collect_window_geometry(page)
+        long_content_issues = fixed_window_issues(long_content_geometry)
+    finally:
+        page.locator("#pt-scroll-probe").evaluate("element => element.remove()")
+    geometry = collect_window_geometry(page)
+    check("长内容 probe 存在时 composer 仍固定且页面不溢出",
+          not long_content_issues, json.dumps(long_content_geometry, ensure_ascii=False))
+    check("长内容只在侧栏/对话/检查器内部滚动且页面不动",
+          left_top > 0 and inspector_top > 0 and chat_top > 0
+          and not page_lock_issues(geometry),
+          json.dumps({"left": left_top, "inspector": inspector_top, "chat": chat_top,
+                      "page": geometry["page"]}, ensure_ascii=False))
+    page.evaluate(
+        """() => document.querySelectorAll('.pt-sidebar, .chat-core [role="log"], .pt-inspector-tabs [role="tabpanel"]').forEach(element => { element.scrollTop = 0; })"""
+    )
+
+
+def open_evidence_tab(page: Any) -> None:
+    page.locator(".pt-chip:has-text('证据')").click()
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('[role="tab"]')]
+            .some(tab => (tab.innerText || '').trim().startsWith('文档')
+                && tab.getAttribute('aria-selected') === 'true')""",
+        timeout=10_000,
+    )
+    page.wait_for_function(
+        """() => {
+            const panel = [...document.querySelectorAll('.pt-inspector-tabs [role="tabpanel"]')]
+                .find(element => element.getClientRects().length);
+            const evidence = panel && panel.querySelector('#pt-evidence');
+            const heading = evidence && evidence.querySelector('h3');
+            if (!panel || !heading) return false;
+            const panelBox = panel.getBoundingClientRect();
+            const headingBox = heading.getBoundingClientRect();
+            return headingBox.top >= panelBox.top - 1 && headingBox.bottom <= panelBox.bottom + 1;
+        }""",
+        timeout=10_000,
+    )
+
+
+def evidence_text(page: Any) -> str:
+    return page.locator('.pt-inspector-tabs [role="tabpanel"]:visible #pt-evidence').inner_text()
+
+
+def inspector_navigation_issues(page: Any) -> list[str]:
+    targets = (
+        (".pt-navbtn:has-text('工作台')", "运行"),
+        (".pt-navbtn:has-text('修复审查')", "差异"),
+        (".pt-navbtn:has-text('游戏库')", "文档"),
+        (".pt-settings", "文档"),
+        (".pt-chip:has-text('证据')", "文档"),
+    )
+    issues = []
+    for selector, expected in targets:
+        open_tab(page, "运行")
+        page.locator(selector).first.click()
+        try:
+            page.wait_for_function(
+                """expected => [...document.querySelectorAll('[role="tab"]')]
+                    .some(tab => (tab.innerText || '').trim().startsWith(expected)
+                        && tab.getAttribute('aria-selected') === 'true')""",
+                arg=expected,
+                timeout=5_000,
+            )
+        except Exception:
+            page.locator(selector).first.click()
+            try:
+                page.wait_for_function(
+                    """expected => [...document.querySelectorAll('[role="tab"]')]
+                        .some(tab => (tab.innerText || '').trim().startsWith(expected)
+                            && tab.getAttribute('aria-selected') === 'true')""",
+                    arg=expected,
+                    timeout=5_000,
+                )
+            except Exception:
+                selected = page.locator('[role="tab"][aria-selected="true"]').inner_text()
+                issues.append(f"{selector}->{expected}:{selected}")
+    return issues
 
 
 def fill_textbox(page: Any, field: Any, value: str) -> None:
@@ -397,8 +621,9 @@ def collect_workbench_run(page: Any) -> dict[str, Any]:
             const frame = document.querySelector('.pt-frame');
             const frameImg = frame ? frame.querySelector('img') : null;
             const frameTxt = frame ? (frame.innerText || '') : '';
-            const tabs = [...document.querySelectorAll('[role="tab"]')]
-                .map(t => (t.innerText || '').trim());
+            const tabs = [...document.querySelectorAll('.pt-railbtn:not(.pt-railtoggle)')]
+                .map(t => ((t.getAttribute('aria-label') || '') + ' '
+                    + (t.getAttribute('data-count') || '')).trim());
             return {
                 sessCount: sess.length,
                 sessMeta: sess.map(s => (s.querySelector('.pt-session-meta') || {}).innerText || ''),
@@ -497,11 +722,13 @@ def collect_nav_badges(page: Any) -> dict[str, Any]:
                 const el = document.querySelector(sel);
                 return el ? getComputedStyle(el, '::before').content : null;
             };
+            const navEl = document.querySelector('.pt-navbtn');
             return {
                 counts,
                 kbdNew: after('.pt-new'),
                 kbdSearch: after('#pt-search'),
                 navIcon: before('.pt-navbtn'),
+                navIconBg: navEl ? getComputedStyle(navEl).backgroundImage : null,
             };
         }"""
     )
@@ -514,7 +741,9 @@ def nav_badge_issues(data: dict[str, Any]) -> list[str]:
         issues.append("nav-counts")
     if "⌘N" not in (data["kbdNew"] or "") or "⌘K" not in (data["kbdSearch"] or ""):
         issues.append("nav-kbd")
-    if not data["navIcon"] or data["navIcon"] in ("none", "normal", ""):
+    icon_glyph = data.get("navIcon") not in (None, "none", "normal", "")
+    icon_bg = "url(" in (data.get("navIconBg") or "")
+    if not icon_glyph and not icon_bg:
         issues.append("nav-icons")
     return issues
 
@@ -554,7 +783,7 @@ def run_sequence(
         chat.press("Enter")
         wait_chat_reports(page, 1)
         scan = chat_text(page)
-        page.screenshot(path=str(OUT / f"{name}-1-scan.png"), full_page=True)
+        page.screenshot(path=str(OUT / f"{name}-1-scan.png"), full_page=False)
         cards = collect_tool_cards(page)
         card_found = tool_card_issues(cards)
         check(f"{name} 聊天工具卡五标题齐套且 step 明细默认折叠", not card_found,
@@ -573,17 +802,33 @@ def run_sequence(
                               ("intro", "introChips", "userRight", "botHead")}, ensure_ascii=False))
 
         open_tab(page, "产物")
-        pack_link = page.locator('a[href*="/gradio_api/file="][href*="/packs/"][href$=".json"]').first
-        pack_link.wait_for(state="visible", timeout=20_000)
+        page.wait_for_function(
+            """seed => [...document.querySelectorAll('a[href*="/gradio_api/file="][href*="/packs/"]')]
+                .some(link => link.href.includes(`-${seed}-`) && link.getClientRects().length)""",
+            arg=seed,
+            timeout=20_000,
+        )
+        pack_link = page.locator(
+            f'a[href*="/gradio_api/file="][href*="/packs/"][href*="-{seed}-"][href$=".json"]'
+        ).first
         href = pack_link.evaluate("link => link.href")
         check(f"{name} 复现包种子与左栏一致", f"-{seed}-" in href, href)
         if not any(result["label"] == "复现包仍可下载" for result in RESULTS):
             download = page.request.get(href)
             check("复现包仍可下载", download.ok and download.json().get("schema") == "gspp/repro/1",
                   str(download.status))
+        open_tab(page, "运行")
         page.get_by_role("button", name="复现", exact=True).click()
         replay = wait_body(page, ("回放校验：", "运行出错"))
-        page.screenshot(path=str(OUT / f"{name}-2-replay.png"), full_page=True)
+        page.wait_for_function(
+            """() => [...document.querySelectorAll('[role="tab"]')]
+                .some(tab => (tab.innerText || '').trim().startsWith('产物')
+                    && tab.getAttribute('aria-selected') === 'true')""",
+            timeout=10_000,
+        )
+        check(f"{name} 复现后定位产物页签", selected_inspector_tab(page) == "产物",
+              selected_inspector_tab(page))
+        page.screenshot(path=str(OUT / f"{name}-2-replay.png"), full_page=False)
 
         open_tab(page, "产物")
         if feedback_loop:
@@ -602,12 +847,24 @@ def run_sequence(
                 raise AssertionError(f"首次审批未绑定无效补丁：{approval[-800:]}")
             check("P1 审批卡在对话流且三按钮齐套", not approval_card_issues(page),
                   repr(approval_card_issues(page)))
+            approval_shell = collect_window_geometry(page)
+            check("P1 审批态仍保持固定窗口", not fixed_window_issues(approval_shell),
+                  json.dumps(approval_shell, ensure_ascii=False))
+            page.get_by_role("button", name="查看差异", exact=True).click()
+            page.wait_for_function(
+                """() => [...document.querySelectorAll('[role="tab"]')]
+                    .some(tab => (tab.innerText || '').trim().startsWith('差异')
+                        && tab.getAttribute('aria-selected') === 'true')""",
+                timeout=10_000,
+            )
+            check("P1 查看差异定位差异页签", selected_inspector_tab(page) == "差异",
+                  selected_inspector_tab(page))
             page.get_by_role("button", name="批准并应用", exact=True).click()
             first_fix = wait_body(page, ("修复结果：", "运行出错"), timeout_s=360)
             check("P1 首次无效补丁如实保持红转绿失败",
                   "修复结果：仍然红" in first_fix and "修复结果：红转绿" not in first_fix,
                   first_fix[-500:])
-            page.screenshot(path=str(OUT / f"{name}-3-first-fix.png"), full_page=True)
+            page.screenshot(path=str(OUT / f"{name}-3-first-fix.png"), full_page=False)
             second_patch = (
                 "var gap = i === 0 ? 0 : 1 + Math.floor(Math.random() * Math.min(G.maxGap, G.reach));")
             fill_textbox(page, new_field, second_patch)
@@ -634,6 +891,18 @@ def run_sequence(
             wait_body(page, ("补丁待审批", "运行出错"))
             check(f"{name} 审批卡在对话流且三按钮齐套", not approval_card_issues(page),
                   repr(approval_card_issues(page)))
+            approval_shell = collect_window_geometry(page)
+            check(f"{name} 审批态仍保持固定窗口", not fixed_window_issues(approval_shell),
+                  json.dumps(approval_shell, ensure_ascii=False))
+            page.get_by_role("button", name="查看差异", exact=True).click()
+            page.wait_for_function(
+                """() => [...document.querySelectorAll('[role="tab"]')]
+                    .some(tab => (tab.innerText || '').trim().startsWith('差异')
+                        && tab.getAttribute('aria-selected') === 'true')""",
+                timeout=10_000,
+            )
+            check(f"{name} 查看差异定位差异页签", selected_inspector_tab(page) == "差异",
+                  selected_inspector_tab(page))
             page.get_by_role("button", name="批准并应用", exact=True).click()
             fix = wait_body(page, ("修复结果：", "运行出错"), timeout_s=360)
         open_tab(page, "产物")
@@ -651,7 +920,10 @@ def run_sequence(
         if "修复结果：红转绿" in fix:
             verdict_panel.filter(has_text="红转绿").wait_for(state="visible", timeout=30_000)
         right_verdict = verdict_panel.inner_text()
-        page.screenshot(path=str(OUT / f"{name}-3-fix.png"), full_page=True)
+        final_shell = collect_window_geometry(page)
+        check(f"{name} 完成态仍保持固定窗口", not fixed_window_issues(final_shell),
+              json.dumps(final_shell, ensure_ascii=False))
+        page.screenshot(path=str(OUT / f"{name}-3-fix.png"), full_page=False)
         return {"scan": scan, "replay": replay, "fix": fix, "verdict": right_verdict}
     finally:
         page.close()
@@ -709,9 +981,11 @@ def main() -> int:
                 with gradio_server("no-chromium", {"PLAYTEST_BROWSER": "disabled"}) as url:
                     disabled_browser = playwright.chromium.launch(**launch_args)
                     page = open_page(disabled_browser, url, all_errors)
+                    open_evidence_tab(page)
                     landing_text = body_text(page)
                     missing = [n for n in static_evidence_needles() if n not in landing_text]
-                    check("Chromium 故障时封存证据仍在首屏", not missing, "缺：" + repr(missing))
+                    check("Chromium 故障时封存证据仍可一键查阅", not missing, "缺：" + repr(missing))
+                    open_tab(page, "运行")
                     chat = page.locator("#chat-input textarea")
                     chat.fill("分析当前游戏")
                     chat.press("Enter")
@@ -723,7 +997,7 @@ def main() -> int:
                         page.get_by_role("button", name="发送", exact=True).click()
                         wait_chat_reports(page, 1, timeout_s=120)
                     failed = body_text(page)
-                    page.screenshot(path=str(OUT / "90-no-chromium.png"), full_page=True)
+                    page.screenshot(path=str(OUT / "90-no-chromium.png"), full_page=False)
                     verdict_count = page.locator(".rail-right .panel").filter(
                         has_text="本局结论").count()
                     check(
@@ -739,6 +1013,10 @@ def main() -> int:
 
                 with gradio_server("normal", {}) as url:
                     landing = open_page(browser, url, all_errors)
+                    initial_theme = landing.evaluate(
+                        "() => document.documentElement.dataset.ptTheme || ''")
+                    check("默认外观与 Agent 参考图一致为深色",
+                          initial_theme == "dark", initial_theme)
                     landing_text = body_text(landing)
                     # 入场 pt-rise 动效最长 .6s+.32s 延迟；抢跑会截到半透明帧，
                     # 目视证据会失真。等 rail 不透明度归一再截。
@@ -747,7 +1025,7 @@ def main() -> int:
                         " return el && getComputedStyle(el).opacity === '1'; }",
                         timeout=15_000)
                     landing.wait_for_timeout(400)
-                    landing.screenshot(path=str(OUT / "00-landing.png"), full_page=True)
+                    landing.screenshot(path=str(OUT / "00-landing.png"), full_page=False)
                     check(
                         "首屏单一入口与结果动作",
                         all(landing.get_by_role("button", name=name, exact=True).count() == 1
@@ -769,9 +1047,9 @@ def main() -> int:
                         and "最近会话" in landing_text,
                     )
                     check(
-                        "右侧检查器三页签",
-                        all(landing.get_by_role("tab", name=n).count() == 1
-                            for n in ("运行", "产物", "差异")),
+                        "右侧检查器四页签",
+                        all(landing.get_by_role("button", name=n, exact=True).count() == 1
+                            for n in ("运行", "产物", "差异", "文档")),
                     )
                     static_data = collect_workbench_static(landing)
                     static_data.update(collect_nav_badges(landing))
@@ -813,6 +1091,20 @@ def main() -> int:
                           layout["game"] == 1 and not layout["legacy"]
                           and layout["rails"] == 2 and layout["chat"] and side_by_side,
                           json.dumps(layout))
+                    shell = collect_window_geometry(landing)
+                    check("桌面固定窗口：页面锁滚、composer 常驻、三栏内部滚动",
+                          not fixed_window_issues(shell), json.dumps(shell, ensure_ascii=False))
+                    planted_shell = dict(shell, scrollY=120)
+                    planted_shell["composer"] = dict(shell["composer"], bottom=shell["viewportHeight"] + 80)
+                    check("负控：页面滚动或 composer 出视口必判红",
+                          {"page-scroll", "composer-outside-viewport"}
+                          <= set(fixed_window_issues(planted_shell)),
+                          repr(fixed_window_issues(planted_shell)))
+                    check_internal_scrolling(landing)
+                    check_page_lock(landing, "桌面 1440px")
+                    nav_issues = inspector_navigation_issues(landing)
+                    check("侧栏与证据 chip 可切换到正确检查器页签",
+                          not nav_issues, repr(nav_issues))
                     landing.set_viewport_size({"width": 768, "height": 900})
                     landing.wait_for_timeout(300)
                     tablet = landing.evaluate(
@@ -827,9 +1119,10 @@ def main() -> int:
                         tablet["sw"] == tablet["cw"] and tablet["input"] >= 280
                         and tablet["rects"][1][1] < tablet["rects"][0][1]
                         and tablet["rects"][0][3] <= tablet["rects"][2][1] + 1)
-                    landing.screenshot(path=str(OUT / "01-tablet-768.png"), full_page=True)
+                    landing.screenshot(path=str(OUT / "01-tablet-768.png"), full_page=False)
                     check("平板 768px 对话核心优先且纵排不重叠",
                           tablet_stacked, json.dumps(tablet))
+                    check_page_lock(landing, "平板 768px")
                     landing.set_viewport_size({"width": 1024, "height": 900})
                     landing.wait_for_timeout(300)
                     desktop = landing.evaluate(
@@ -841,9 +1134,14 @@ def main() -> int:
                         and desktop["rects"][1][2] >= 280
                         and max(y for _, y, _ in desktop["rects"]) - min(y for _, y, _ in desktop["rects"]) <= 4
                         and desktop["rects"][0][0] < desktop["rects"][1][0] < desktop["rects"][2][0])
-                    landing.screenshot(path=str(OUT / "02-desktop-1024.png"), full_page=True)
+                    landing.screenshot(path=str(OUT / "02-desktop-1024.png"), full_page=False)
                     check("桌面 1024px 三栏同排且中栏可用",
                           desktop_side_by_side, json.dumps(desktop))
+                    check_page_lock(landing, "桌面 1024px")
+                    desktop_shell = collect_window_geometry(landing)
+                    check("桌面 1024px 完整固定窗口",
+                          not fixed_window_issues(desktop_shell),
+                          json.dumps(desktop_shell, ensure_ascii=False))
                     for boundary_width in (1023, 1200, 1201):
                         landing.set_viewport_size({"width": boundary_width, "height": 900})
                         landing.wait_for_timeout(300)
@@ -866,14 +1164,81 @@ def main() -> int:
                             and rects[0][3] <= rects[2][1] + 1)
                         boundary_ok = stacked if boundary_width == 1023 else (
                             same_row and boundary["sw"] == boundary["cw"])
-                        landing.screenshot(path=str(OUT / f"03-boundary-{boundary_width}.png"), full_page=True)
+                        landing.screenshot(path=str(OUT / f"03-boundary-{boundary_width}.png"), full_page=False)
                         check(f"响应式边界 {boundary_width}px", boundary_ok, json.dumps(boundary))
+                        check_page_lock(landing, f"响应式边界 {boundary_width}px")
+                        boundary_shell = collect_window_geometry(landing)
+                        if boundary_width == 1023:
+                            wrap = landing.locator('.gradio-container > .main.fillable > .wrap')
+                            wrap_before = wrap.evaluate("element => element.scrollTop")
+                            topbar_box = landing.locator(".pt-topbar").bounding_box()
+                            assert topbar_box is not None
+                            landing.mouse.move(topbar_box["x"] + topbar_box["width"] / 2,
+                                               topbar_box["y"] + topbar_box["height"] / 2)
+                            landing.mouse.wheel(0, 600)
+                            landing.wait_for_timeout(120)
+                            wrap_after = wrap.evaluate("element => element.scrollTop")
+                            check("1023px 窄屏仅外壳 wrap 内部滚动",
+                                  wrap_after > wrap_before
+                                  and not page_lock_issues(collect_window_geometry(landing)),
+                                  json.dumps({"before": wrap_before, "after": wrap_after,
+                                              "geometry": boundary_shell}, ensure_ascii=False))
+                            wrap.evaluate("element => { element.scrollTop = 0; }")
+                        else:
+                            check(f"桌面 {boundary_width}px 完整固定窗口",
+                                  not fixed_window_issues(boundary_shell),
+                                  json.dumps(boundary_shell, ensure_ascii=False))
                     check(
                         "首屏含上传你的游戏入口",
                         "上传并分析" in landing_text and "上传你的游戏" in landing_text,
                     )
-                    missing = [n for n in static_evidence_needles() if n not in landing_text]
-                    check("首屏展示真实封存台账且标明非实时", not missing, "缺：" + repr(missing))
+                    open_evidence_tab(landing)
+                    docs_text = evidence_text(landing)
+                    evidence_geometry = landing.evaluate(
+                        """() => {
+                            const panel = [...document.querySelectorAll('.pt-inspector-tabs [role="tabpanel"]')]
+                                .find(element => element.getClientRects().length);
+                            const heading = panel && panel.querySelector('#pt-evidence h3');
+                            if (!panel || !heading) return null;
+                            const p = panel.getBoundingClientRect();
+                            const h = heading.getBoundingClientRect();
+                            return {panelTop: p.top, panelBottom: p.bottom,
+                                    headingTop: h.top, headingBottom: h.bottom};
+                        }"""
+                    )
+                    evidence_visible = (
+                        evidence_geometry is not None
+                        and evidence_geometry["headingTop"] >= evidence_geometry["panelTop"] - 1
+                        and evidence_geometry["headingBottom"] <= evidence_geometry["panelBottom"] + 1
+                    )
+                    check("证据入口将封存证据标题滚入检查器可视区", evidence_visible,
+                          json.dumps(evidence_geometry, ensure_ascii=False))
+                    evidence_table = landing.evaluate(
+                        """() => {
+                            const table = document.querySelector('#pt-evidence table');
+                            const prose = table && table.closest('div.prose');
+                            if (!table || !prose) return null;
+                            return {
+                                widths: [...table.querySelectorAll('thead th')]
+                                    .map(cell => cell.getBoundingClientRect().width),
+                                tableScrollWidth: table.scrollWidth,
+                                proseClientWidth: prose.clientWidth,
+                                proseScrollWidth: prose.scrollWidth,
+                            };
+                        }"""
+                    )
+                    evidence_table_readable = (
+                        evidence_table is not None
+                        and len(evidence_table["widths"]) == 5
+                        and all(width >= 70 for width in evidence_table["widths"])
+                        and evidence_table["tableScrollWidth"] >= 640
+                        and evidence_table["proseScrollWidth"] > evidence_table["proseClientWidth"]
+                    )
+                    check("证据表列宽可读且宽表在容器内横滚", evidence_table_readable,
+                          json.dumps(evidence_table, ensure_ascii=False))
+                    missing = [n for n in static_evidence_needles() if n not in docs_text]
+                    check("封存台账经证据入口查阅且标明非实时", not missing, "缺：" + repr(missing))
+                    landing.screenshot(path=str(OUT / "04-evidence-docs.png"), full_page=False)
                     check("禁用模型时横幅明示未配置", "推理端点未配置" in landing_text)
                     landing.close()
 
@@ -916,7 +1281,7 @@ def main() -> int:
                         except AssertionError as exc:
                             up_text = chat_text(up)
                             up_error = str(exc)
-                        up.screenshot(path=str(OUT / "05-upload-e2e.png"), full_page=True)
+                        up.screenshot(path=str(OUT / "05-upload-e2e.png"), full_page=False)
                         check("上传点击→分析 e2e 在 Chatbot 产出体检报告",
                               not up_error and not upload_report_issues(up_text),
                               up_error or up_text[up_text.find("AI 体检报告"):][:160])
@@ -939,9 +1304,10 @@ def main() -> int:
                     mw = mob.evaluate(
                         "()=>({sw:document.documentElement.scrollWidth,"
                         "cw:document.documentElement.clientWidth})")
-                    mob.screenshot(path=str(OUT / "06-mobile-375.png"), full_page=True)
+                    mob.screenshot(path=str(OUT / "06-mobile-375.png"), full_page=False)
                     check("移动 375px 页面无横向溢出",
                           not mobile_overflow_issues(mw["sw"], mw["cw"]), f"sw={mw['sw']} cw={mw['cw']}")
+                    check_page_lock(mob, "移动 375px")
                     check("负控：超宽判红、等宽沉默",
                           mobile_overflow_issues(500, 375) == ["mobile-overflow"]
                           and mobile_overflow_issues(375, 375) == [])
@@ -1030,8 +1396,7 @@ def main() -> int:
                     pe = pr.evaluate(
                         "()=>{const d=e=>e?getComputedStyle(e).display:null;"
                         "const qa=s=>[...document.querySelectorAll(s)];"
-                        "const h=[...document.querySelectorAll('h2,h3')]"
-                        ".find(e=>(e.innerText||'').includes('本地封存证据'));"
+                        "const h=document.querySelector('.pt-evidence-print h3');"
                         "const body=(document.body.innerText||'');"
                         "return {stage:qa('.block.stage.hide-container').map(d),"
                         "padded:qa('.stage-col .block.panel.padded').map(d),"
@@ -1043,6 +1408,38 @@ def main() -> int:
                           and all(x == "none" for x in pe["padded"])
                           and pe["h3"] == "rgb(17, 17, 17)" and pe["kept"] and pe["h3_visible"],
                           json.dumps(pe))
+                    pr.emulate_media(media="screen")
+                    open_evidence_tab(pr)
+                    pr.emulate_media(media="print")
+                    pr.wait_for_timeout(300)
+                    pe_docs = pr.evaluate(
+                        """() => {
+                            const printHeading = document.querySelector('.pt-evidence-print h3');
+                            const docsHeading = document.querySelector('.pt-inspector-tabs #pt-evidence h3');
+                            const selected = [...document.querySelectorAll('[role="tab"][aria-selected="true"]')]
+                                .some(tab => (tab.innerText || '').trim().startsWith('文档'));
+                            const table = document.querySelector('.pt-evidence-print table');
+                            const prose = table && table.closest('div.prose');
+                            return {selected,
+                                    printCount: document.querySelectorAll('.block.pt-evidence-print').length,
+                                    printVisible: !!printHeading && printHeading.getClientRects().length > 0,
+                                    docsVisible: !!docsHeading && docsHeading.getClientRects().length > 0,
+                                    tableWidth: table ? table.getBoundingClientRect().width : 0,
+                                    tableScrollWidth: table ? table.scrollWidth : 0,
+                                    proseClientWidth: prose ? prose.clientWidth : 0,
+                                    proseScrollWidth: prose ? prose.scrollWidth : 0};
+                        }"""
+                    )
+                    pr.screenshot(path=str(OUT / "07b-print-after-docs.png"), full_page=True)
+                    check("文档页签打开后打印仍只显示封存证据副本",
+                          pe_docs["selected"] and pe_docs["printCount"] == 1
+                          and pe_docs["printVisible"] and not pe_docs["docsVisible"],
+                          json.dumps(pe_docs))
+                    check("打印面证据表不超出纸面容器",
+                          pe_docs["tableWidth"] > 0
+                          and pe_docs["tableScrollWidth"] <= pe_docs["proseClientWidth"] + 1
+                          and pe_docs["proseScrollWidth"] <= pe_docs["proseClientWidth"] + 1,
+                          json.dumps(pe_docs))
                     # A：深色模式下打印必须回浅色 token（:root[data-pt-theme=dark] 重置）。
                     pr.emulate_media(media="screen")
                     pr.wait_for_timeout(200)
@@ -1066,6 +1463,8 @@ def main() -> int:
                     pr.emulate_media(media="screen")
                     pr.wait_for_timeout(300)
                     pr.get_by_role("button", name="发送", exact=True).focus()
+                    pr.keyboard.press("Shift+Tab")
+                    pr.keyboard.press("Tab")
                     pr.wait_for_timeout(700)
                     fm = pr.evaluate(
                         "()=>{const a=document.activeElement,s=getComputedStyle(a);"
@@ -1074,6 +1473,18 @@ def main() -> int:
                     check("键盘焦点环 2px 靛蓝",
                           fm["outline"] == "2px solid rgb(91, 91, 214)", json.dumps(fm))
                     check("color-scheme 为 light", "light" in (fm["scheme"] or ""), json.dumps(fm))
+                    pr.locator(".pt-navbtn:has-text('工作台')").first.click()
+                    pr.locator("#chat-input textarea").click()
+                    pr.wait_for_timeout(300)
+                    ring = pr.evaluate(
+                        """() => [...document.querySelectorAll('.pt-navbtn')]
+                            .map(b => { const s = getComputedStyle(b);
+                                return {w: s.outlineWidth, st: s.outlineStyle, c: s.outlineColor}; })"""
+                    )
+                    ring_visible = [r for r in ring
+                                    if r["st"] != "none" and r["w"] != "0px"
+                                    and r["c"] not in ("rgba(0, 0, 0, 0)", "transparent")]
+                    check("鼠标点击后导航不残留焦点光环", not ring_visible, json.dumps(ring))
                     pr.close()
 
                     st = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -1301,7 +1712,7 @@ def main() -> int:
                               issue_response.ok and "未自动创建 Issue" in issue_text
                               and "复现包" in issue_text,
                               f"status={issue_response.status} bytes={len(issue_text.encode('utf-8'))}")
-                        page.screenshot(path=str(OUT / "81-run-comparison-issue.png"), full_page=True)
+                        page.screenshot(path=str(OUT / "81-run-comparison-issue.png"), full_page=False)
                         page.set_viewport_size({"width": 375, "height": 900})
                         mobile_geometry = table.evaluate(
                             """root => ({
@@ -1322,7 +1733,7 @@ def main() -> int:
                               and mobile_geometry["pageWidth"] <= mobile_geometry["viewportWidth"]
                               and mobile_geometry["panelScrollWidth"] <= mobile_geometry["panelWidth"],
                               json.dumps(mobile_geometry, ensure_ascii=False))
-                        page.screenshot(path=str(OUT / "82-run-comparison-issue-mobile.png"), full_page=True)
+                        page.screenshot(path=str(OUT / "82-run-comparison-issue-mobile.png"), full_page=False)
                     finally:
                         page.close()
 
@@ -1365,7 +1776,7 @@ def main() -> int:
         "ok": not failed,
         "checks": RESULTS,
         "artifacts": str(OUT),
-        "visual_scope": ["桌面首屏", "两条扫描/回放/修复态", "P1 两轮审批与执行反馈", "Chromium 故障态", "上传点击e2e", "对话流与重复触发保护", "运行对比与 Issue 桌面/375px", "移动375px", "打印面"],
+        "visual_scope": ["默认深色桌面首屏", "固定窗口与三栏内部滚动", "检查器导航与证据入口", "两条扫描/回放/修复态", "P1 两轮审批与执行反馈", "Chromium 故障态", "上传点击e2e", "对话流与重复触发保护", "运行对比与 Issue 桌面/375px", "移动375px", "打印面"],
         "not_tested": ["公开创空间"],
     }
     (OUT / "summary.json").write_text(
