@@ -827,6 +827,7 @@ def propose_fix(game: str, pack_path: str | None, old_text: str, new_text: str,
         return commit(("本轮修复已达到 3 次尝试上限；请开始新的分析后再修复。", None,
                         gr.update(interactive=False), gr.update(interactive=False)))
     feedback = _fix_feedback(previous)
+    llm_fallback = False
     explicit_manual = bool(old_text and new_text) and not _client.cfg.available()
     remembered = None if explicit_manual else _MEMORY.lookup(
         source_digest=context["source_digest"], pack_id=context["pack_id"],
@@ -844,9 +845,18 @@ def propose_fix(game: str, pack_path: str | None, old_text: str, new_text: str,
         patch = LLMProposer(_client).propose(pack, sources, feedback=feedback)
         if not patch or not all(isinstance(patch.get(k), str) and patch[k]
                                 for k in ("path", "old", "new")):
-            return commit(("模型未给出可审批的精确补丁；未生成审批令牌。", None,
-                            gr.update(interactive=False), gr.update(interactive=False)))
-        proposer = "llm"
+            _TRACE.record(run_id=context["pack_id"], tool="llm_propose_failed",
+                          inputs={"feedback": bool(feedback)},
+                          output={"fallback": "manual"}, cost={}, wall_ms=0)
+            if old_text and new_text:
+                patch = {"path": "index.html", "old": old_text, "new": new_text}
+                proposer = "manual"
+                llm_fallback = True
+            else:
+                return commit(("模型未给出可审批的精确补丁；未生成审批令牌。", None,
+                                gr.update(interactive=False), gr.update(interactive=False)))
+        else:
+            proposer = "llm"
     else:
         if not old_text or not new_text:
             return commit(("补丁的 old / new 都不能为空 —— 空补丁永远不会改变判据。", None,
@@ -892,6 +902,9 @@ def propose_fix(game: str, pack_path: str | None, old_text: str, new_text: str,
     if proposer == "memory":
         md += ("\n\n> 🧠 记忆命中：同源码摘要 + 同复现包 + 同缺陷签名 + 同工具版本。"
                "记忆只是提示，不是结论 —— 本次仍会重新执行并复验。")
+    if llm_fallback:
+        md += ("\n\n> ⚠️ 模型未给出可审批的精确补丁（调用失败或输出不合约），"
+               "已回退到人工锚点补丁；来源如实标注为人工提供，审批与复验照常。")
     if history:
         md = _render_fix_history(history) + "\n\n" + md
     if patch.get("explanation"):

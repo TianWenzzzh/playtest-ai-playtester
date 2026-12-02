@@ -266,9 +266,13 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
               scan_text[scan_text.find("AI 体检报告"):][:260] if "AI 体检报告" in scan_text else scan_text[-260:])
 
         open_tab(scope, "复现包")
-        scope.locator('a[href*="/gradio_api/file="][href$=".json"]').first.wait_for(
-            state="visible", timeout=120_000)
-        scope.get_by_role("button", name="复现", exact=True).click()
+        replay_btn = scope.get_by_role("button", name="复现", exact=True)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if not replay_btn.is_disabled():
+                break
+            time.sleep(0.5)
+        replay_btn.click()
         replay_text = wait_body(scope, ("回放校验：", "运行出错"))
         page.screenshot(path=str(OUT / "public-normal-replay.png"), full_page=True)
         check("公开一键复现逐帧通过",
@@ -276,7 +280,9 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
 
         open_tab(scope, "产物")
         scope.get_by_role("button", name="修复", exact=True).click()
-        scope.get_by_role("button", name="批准并应用", exact=True).click()
+        approve = scope.get_by_role("button", name="批准并应用", exact=True)
+        approve.wait_for(state="visible", timeout=180_000)
+        approve.click()
         fix_text = wait_body(scope, ("修复结果：", "运行出错"), timeout_s=420)
         page.screenshot(path=str(OUT / "public-normal-fix.png"), full_page=True)
         check("公开修复显示红转绿并标明补丁来源",
