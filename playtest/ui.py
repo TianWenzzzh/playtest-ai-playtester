@@ -842,7 +842,13 @@ def propose_fix(game: str, pack_path: str | None, old_text: str, new_text: str,
                       output={"patch": patch}, cost={}, wall_ms=0)
     elif _client.cfg.available():
         sources = stage_sources(GAMES_DIR / game, WORK / "propose")
-        patch = LLMProposer(_client).propose(pack, sources, feedback=feedback)
+        try:
+            patch = LLMProposer(_client).propose(pack, sources, feedback=feedback)
+        except Exception as exc:  # 模型层任何异常都不得断掉审批闭环
+            _TRACE.record(run_id=context["pack_id"], tool="llm_propose_error",
+                          inputs={"error": type(exc).__name__},
+                          output={"fallback": "manual"}, cost={}, wall_ms=0)
+            patch = None
         if not patch or not all(isinstance(patch.get(k), str) and patch[k]
                                 for k in ("path", "old", "new")):
             _TRACE.record(run_id=context["pack_id"], tool="llm_propose_failed",

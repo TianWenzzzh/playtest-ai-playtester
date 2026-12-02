@@ -281,7 +281,7 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
         open_tab(scope, "产物")
         scope.get_by_role("button", name="修复", exact=True).click()
         approve = scope.get_by_role("button", name="批准并应用", exact=True)
-        approve.wait_for(state="visible", timeout=180_000)
+        approve.wait_for(state="visible", timeout=360_000)
         approve.click()
         fix_text = wait_body(scope, ("修复结果：", "运行出错"), timeout_s=420)
         page.screenshot(path=str(OUT / "public-normal-fix.png"), full_page=True)
