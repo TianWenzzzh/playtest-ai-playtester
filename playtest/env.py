@@ -182,7 +182,7 @@ def shared_browser(headless: bool = True, *, sandboxed: bool = False):
         shutdown_browser()
     if _shared["browser"] is None:
         _shared["pw"] = sync_playwright().start()
-        args = ["--disable-gpu", "--mute-audio"]
+        args = ["--disable-gpu", "--mute-audio", "--site-per-process"]
         if sandboxed:
             args.extend(["--host-resolver-rules=MAP * ~NOTFOUND",
                          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
