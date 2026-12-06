@@ -228,6 +228,13 @@ def certify(
             })
             if step_rc != 0:
                 rc = 1
+                try:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+                    print(f"--- failing step tail: {step.name} (rc={step_rc}) ---", flush=True)
+                    for line in tail:
+                        print(line, flush=True)
+                except OSError:
+                    pass
                 break
 
     finished_digest = source_digest(root)
