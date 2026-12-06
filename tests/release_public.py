@@ -244,7 +244,7 @@ def verify_repo_clone(repo_url: str) -> pathlib.Path | None:
 def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[str]:
     page, scope, page_errors, inferences = open_cold_page(browser, url, "public-normal-actions")
     try:
-        text = body_text(scope)
+        text = wait_body(scope, ("封存证据",), timeout_s=120)
         missing = [needle for needle in needles if needle not in text]
         check("公开首屏完整展示封存台账", not missing, "缺：" + repr(missing))
         check("公开三按钮各恰好可见一次",
@@ -297,7 +297,7 @@ def verify_public_actions(browser: Any, url: str, needles: list[str]) -> list[st
 def verify_model_degraded(browser: Any, url: str, needles: list[str]) -> None:
     page, scope, _, requests = open_cold_page(browser, url, "public-model-disabled")
     try:
-        text = body_text(scope)
+        text = wait_body(scope, ("封存证据",), timeout_s=120)
         missing = [needle for needle in needles if needle not in text]
         check("模型禁用实例仍展示封存台账", not missing, "缺：" + repr(missing))
         check("模型禁用实例明确说明端点未配置", "推理端点未配置" in text, text[:260])
@@ -309,7 +309,7 @@ def verify_model_degraded(browser: Any, url: str, needles: list[str]) -> None:
 def verify_browser_degraded(browser: Any, url: str, needles: list[str]) -> None:
     page, scope, _, _ = open_cold_page(browser, url, "public-browser-disabled")
     try:
-        landing = body_text(scope)
+        landing = wait_body(scope, ("封存证据",), timeout_s=120)
         missing = [needle for needle in needles if needle not in landing]
         check("Chromium 禁用实例仍展示封存台账", not missing, "缺：" + repr(missing))
         chat = scope.locator("#chat-input textarea")
@@ -395,7 +395,7 @@ def main() -> int:
                     normal = os.environ["PLAYTEST_PUBLIC_URL"]
                     for visit in (1, 2):
                         page, scope, _, _ = open_cold_page(browser, normal, f"public-normal-{visit}")
-                        text = body_text(scope)
+                        text = wait_body(scope, ("封存证据",), timeout_s=120)
                         missing = [needle for needle in needles if needle not in text]
                         check(f"公开 URL 第 {visit} 次冷启动首屏台账完整", not missing, "缺：" + repr(missing))
                         page.close()
