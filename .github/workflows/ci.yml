@@ -21,6 +21,8 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: pip install build
+      - name: allow unprivileged user namespaces (chromium sandbox)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: python -m playwright install --with-deps chromium
       - run: python -B tools/check_docs.py
       - run: python -B tools/check_package.py
@@ -38,5 +40,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: allow unprivileged user namespaces (chromium sandbox)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: python -m playwright install --with-deps chromium
       - run: python -B tools/certify.py full
